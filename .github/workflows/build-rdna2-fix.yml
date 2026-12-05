@@ -1,0 +1,35 @@
+name: Build RDNA2 issue 13 fix
+on:
+  push:
+    branches:
+      - fix/rdna2-issue13
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+      - name: Locate DirectX Shader Compiler
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\dxc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxc) { throw "Windows SDK dxc.exe not found" }
+          "DXC=$($dxc.FullName)" >> $env:GITHUB_ENV
+      - name: Compile LARP
+        run: cargo build --locked --release -p larp
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: larp-amd-4.2-issue13-fixed
+          path: target/release/larp.exe
+          if-no-files-found: error
