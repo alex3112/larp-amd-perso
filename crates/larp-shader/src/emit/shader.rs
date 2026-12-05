@@ -654,6 +654,12 @@ impl Shader {
         // non-uniform mark is read as one value for the wave first, ahead of the clamps below,
         // so the driver makes the handle from a scalar (not in compute programs lowered in lane
         // pairs, which take no wave operation in a lane branch; nothing for a constant).
+        // RDNA2 issue #13: preserve per-lane dynamic resource indices in this compute shader.
+        let nonuniform = nonuniform
+            || (super::lower::heap_first_lane()
+                && super::by_hash::current_hash() == 0x3e28ebd6128bd351
+                && !sampler
+                && !matches!(index, V::Const(_)));
         let index = if super::lower::heap_first_lane()
             && !nonuniform
             && !matches!(index, V::Const(_))
