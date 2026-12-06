@@ -1512,7 +1512,7 @@ pub(crate) mod check {
     pub(super) fn now(memory: usize) {
         // Native allocations have no CPU bytes to hash. The allocator's
         // fault guard detects an unexpected access instead.
-        if crate::wcdemand::native_page(memory) {
+        if !crate::resource_plan::verify_events() || crate::wcdemand::native_page(memory) {
             return;
         }
         let Some((len, events)) =
@@ -1533,6 +1533,7 @@ pub(crate) mod check {
     /// with no write lock open is hashed again and held against the hash of
     /// its last event. A lock or an event while hashing leaves it unjudged.
     pub(crate) fn sweep() {
+        if !crate::resource_plan::verify_events() { return; }
         let todo: Vec<(usize, usize, u64, u64)> = registry()
             .iter()
             .filter(|(_, b)| b.taken && b.ring)

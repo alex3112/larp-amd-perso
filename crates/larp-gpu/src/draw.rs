@@ -1596,7 +1596,7 @@ struct Picks {
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: crate::resource_plan::WatchIndex,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
     /// refreshes each copy over the span its views cover, and working the
@@ -1639,13 +1639,27 @@ impl Picks {
                 self.views -= 1;
             }
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
+        self.by_watch.remove(was.watch, slot);
+        Some(was)
+    }
+
+    /// A named slot can still resolve to exactly the same owner and range.
+    /// Keep its persistent reverse indexes in that case.
+    fn replace(&mut self, slot: u32, now: Option<Picked>) {
+        if let (Some(old), Some(new)) = (self.slots.get(&slot), now.as_ref()) {
+            let same_copy = match (&old.copy, &new.copy) {
+                (None, None) => true,
+                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && (a.1, a.2) == (b.1, b.2),
+                _ => false,
+            };
+            if same_copy && old.entry == new.entry && old.watch == new.watch {
+                return;
             }
         }
-        Some(was)
+        self.take(slot);
+        if let Some(now) = now {
+            self.put(slot, now);
+        }
     }
 
     fn put(&mut self, slot: u32, picked: Picked) {
@@ -1662,7 +1676,7 @@ impl Picks {
             *span.to.entry(*to).or_default() += 1;
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        self.by_watch.insert(picked.watch, slot);
         self.slots.insert(slot, picked);
     }
 
@@ -3445,11 +3459,7 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
+                    picks.by_watch.affected(&changes, &mut slots);
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -3481,7 +3491,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let named = slots.len();
         #[cfg(feature = "diagnostics")]
-        if !all {
+        if !all && crate::resource_plan::verify_events() {
             let share = host.buffer_slot_count().div_ceil(SWEEP_PASSES);
             let swept = host.buffer_slots_from(picks.cursor, share);
             picks.cursor = match swept.last() {
@@ -3503,7 +3513,8 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
+            #[cfg(feature = "diagnostics")]
+            let _before = picks.slots.get(&index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -3534,7 +3545,7 @@ impl State {
                     crate::descriptor::host::buffer_copy_watched(view).map(|(found, watch)| {
                         let copy = found.map(|((shadow, address, len), _)| {
                             #[cfg(feature = "diagnostics")]
-                            if host.shows(index, &shadow.buffer) == Some(false) {
+                            if crate::resource_plan::verify_events() && host.shows(index, &shadow.buffer) == Some(false) {
                                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
                             }
                             (shadow.shared(), address, address + len)
@@ -3546,20 +3557,19 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             if let Some((written, seq_then, ended_then)) = swept
-                && let before = &_before
-                && let Some(what) = Picks::unheard(before.as_ref(), view.is_some(), now.as_ref())
+                && let Some(what) = Picks::unheard(_before, view.is_some(), now.as_ref())
                 && !written
             {
                 // Named since the pass began, for the next pass: by a
                 // change of the copies of its memory, or by a release that
                 // ended its view. (A log that lost some counts as naming.)
-                let watches = [before.as_ref().map(|p| p.watch), now.as_ref().map(|p| p.watch)];
+                let watches = [_before.map(|p| p.watch), now.as_ref().map(|p| p.watch)];
                 let changed = crate::descriptor::stage::changes_in(seq, seq_then).is_none_or(|told| {
                     let told = joined(told);
                     watches.iter().flatten().any(|watch| meets(&told, *watch))
                 });
                 let released = crate::descriptor::ended_in(ended, ended_then).is_none_or(|gone| {
-                    before.as_ref().and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
+                    _before.and_then(|p| p.entry).is_some_and(|entry| gone.contains(&entry))
                 });
                 if !changed && !released {
                     HEAP_SWEEP_FOUND[what].fetch_add(1, Ordering::Relaxed);
@@ -3577,8 +3587,8 @@ impl State {
                         tracing::warn!(
                             slot = index,
                             found = WHAT[what],
-                            watched = ?before.as_ref().map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
-                            entry = ?before.as_ref().and_then(|p| p.entry),
+                            watched = ?_before.map(|p| format!("{:#x}..{:#x}", p.watch.0, p.watch.1)),
+                            entry = ?_before.and_then(|p| p.entry),
                             view = %text,
                             "buffer views picked by index: the sweep found a slot changed that no event had named (the \
                              first 32 are said)"
@@ -3586,9 +3596,7 @@ impl State {
                     }
                 }
             }
-            if let Some(now) = now {
-                picks.put(index, now);
-            }
+            picks.replace(index, now);
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
@@ -5861,6 +5869,9 @@ impl State {
     /// lock (the lock was open at the ask the slot's bit stands on).
     #[cfg(feature = "diagnostics")]
     fn repeat_checked(&self, list: &HostList, r: &crate::descriptor::Record, refreshed: bool) {
+        if !crate::resource_plan::verify_events() {
+            return;
+        }
         use crate::descriptor::host::drawstat;
         drawstat::add(drawstat::REPEAT_COMPARED, 1);
         let Some(taken) = crate::descriptor::stage::find(r, &self.live) else {

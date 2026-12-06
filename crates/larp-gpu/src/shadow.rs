@@ -3324,9 +3324,36 @@ pub(crate) enum Registered {
 /// creation of a buffer object of `crate::bufobj` this registration is the
 /// object's, and other title buffers still registered over its bytes are
 /// let go the same way.
+static NATIVE_RESOURCES: RwLock<BTreeMap<usize, (u64, u64)>> = RwLock::new(BTreeMap::new());
+
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
     let class = crate::wcheap::registering(start as usize, len as usize);
+    let native = matches!(&class, Registered::Taken(false))
+        && crate::wcdemand::native_owner(start as usize)
+            .is_some_and(|(a, b)| a as u64 == start && (b - a) as u64 == len);
     insert(resource, start, len, class);
+    if native {
+        NATIVE_RESOURCES.write().unwrap_or_else(|e| e.into_inner()).insert(resource, (start, len));
+    }
+}
+
+/// A barrier names the actual registered GPU-only resource, not a guessed
+/// address or a potentially expired title pointer. Never create a backing
+/// or upload memory from the barrier path.
+pub(crate) fn native_barrier_owner(resource: usize) -> Option<Arc<Shadow>> {
+    let (start, len) = *NATIVE_RESOURCES.read().unwrap_or_else(|e| e.into_inner()).get(&resource)?;
+    let (a, b) = crate::wcdemand::native_owner(start as usize)?;
+    if a as u64 != start || (b - a) as u64 != len {
+        return None;
+    }
+    let map = buffers();
+    let e = map.get(&(start, resource))?;
+    if !e.taken || e.upload || e.end != start.checked_add(len)? {
+        return None;
+    }
+    let copy = e.shadow.as_ref()?;
+    (copy.owned() && copy.span() == (start, len) && copy.readback().is_none()
+        && !copy.pieces_buffer() && !copy.has_grids()).then(|| copy.clone())
 }
 
 /// The buffer object `object` (`crate::bufobj`), which no resource of the
@@ -3701,17 +3728,15 @@ fn owned_upload_held(
             };
             // Diagnostics builds' check hashes what goes up: read beside,
             // not from the upload memory (write-combined).
-            #[cfg(feature = "diagnostics")]
-            {
+            if cfg!(feature = "diagnostics") && crate::resource_plan::verify_events() {
                 let mut beside = vec![0u8; len as usize];
                 if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
                     beside.fill(0);
                 }
                 into.copy_from_slice(&beside);
                 crate::bufobj::sent(object, why, &beside);
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
+            } else {
+                // No temporary CPU mirror solely for the diagnostic hash.
                 if !crate::host::read_title(shadow.start as *const u8, into) {
                     into.fill(0);
                 }
@@ -3766,6 +3791,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
+    NATIVE_RESOURCES.write().unwrap_or_else(|e| e.into_inner()).remove(&resource);
     let mut map = buffers_mut();
     // Another buffer or a window answers for its range from now on (told
     // under the lock).

@@ -1,0 +1,256 @@
+//! Persistent resource dependency index and immutable upload planning.
+//! The optimizations preserve existing ownership, publication and fence
+//! semantics. Validation sweeps are optional; correctness-critical events
+//! and fallback full invalidation are not.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+
+pub(crate) fn verify_events() -> bool {
+    static VERIFY: OnceLock<bool> = OnceLock::new();
+    *VERIFY.get_or_init(|| {
+        let enabled = std::env::var_os("LARP_VERIFY_RESOURCE_EVENTS").is_some_and(|v| v == "1");
+        tracing::info!(enabled, "resource plan: expensive event verification (LARP_VERIFY_RESOURCE_EVENTS)");
+        enabled
+    })
+}
+
+type Range = (u64, u64);
+const PAGE: u64 = 65536;
+const MAX_PAGES: u64 = 16;
+
+fn pages((from, to): Range) -> Option<(u64, u64)> {
+    (from < to).then(|| (from / PAGE, (to - 1) / PAGE))
+}
+
+/// Short watches use a sparse reverse page index. Large watches are stored
+/// once, not expanded over potentially gigabytes. Exact overlap is always
+/// checked after selecting candidates.
+#[derive(Default)]
+pub(crate) struct WatchIndex {
+    slots: HashMap<Range, BTreeSet<u32>>,
+    pages: BTreeMap<u64, HashSet<Range>>,
+    wide: HashSet<Range>,
+}
+
+impl WatchIndex {
+    pub(crate) fn insert(&mut self, range: Range, slot: u32) {
+        let entry = self.slots.entry(range).or_default();
+        let first = entry.is_empty();
+        entry.insert(slot);
+        if !first { return; }
+        match pages(range) {
+            Some((a, b)) if b - a < MAX_PAGES => {
+                for page in a..=b {
+                    self.pages.entry(page).or_default().insert(range);
+                }
+            }
+            Some(_) => { self.wide.insert(range); }
+            None => {}
+        }
+    }
+
+    pub(crate) fn remove(&mut self, range: Range, slot: u32) {
+        let Some(entry) = self.slots.get_mut(&range) else { return };
+        entry.remove(&slot);
+        if !entry.is_empty() { return; }
+        self.slots.remove(&range);
+        match pages(range) {
+            Some((a, b)) if b - a < MAX_PAGES => {
+                for page in a..=b {
+                    if let Some(watches) = self.pages.get_mut(&page) {
+                        watches.remove(&range);
+                        if watches.is_empty() { self.pages.remove(&page); }
+                    }
+                }
+            }
+            Some(_) => { self.wide.remove(&range); }
+            None => {}
+        }
+    }
+
+    /// Changes are sorted and joined by the caller. A wide invalidation
+    /// iterates existing page keys, not every virtual page in its range.
+    pub(crate) fn affected(&self, changes: &[Range], out: &mut Vec<u32>) {
+        let mut seen = HashSet::new();
+        for &change in changes {
+            let Some((a, b)) = pages(change) else { continue };
+            for (_, watches) in self.pages.range(a..=b) {
+                for &watch in watches {
+                    if watch.0 < change.1 && change.0 < watch.1 && seen.insert(watch) {
+                        if let Some(slots) = self.slots.get(&watch) {
+                            out.extend(slots.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+        for &watch in &self.wide {
+            let k = changes.partition_point(|r| r.1 <= watch.0);
+            if changes.get(k).is_some_and(|r| r.0 < watch.1) {
+                if let Some(slots) = self.slots.get(&watch) {
+                    out.extend(slots.iter().copied());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CopyPart {
+    pub index: usize,
+    pub skip: u64,
+    pub len: u64,
+}
+
+/// Immutable source snapshots; destinations do not alias one another.
+/// Visit writes backwards, retaining only bytes not replaced by a later
+/// write. Output disjoint destination intervals in address order. Thus
+/// one copy list suffices without weakening any inter-submission fence.
+/// Return None for invalid input or excessive fragmentation; caller
+/// retains the original ordered-run implementation in that case.
+pub(crate) fn copy_plan(copies: &[(usize, u64, u64)]) -> Option<Vec<CopyPart>> {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("LARP_COPY_PLAN").is_none_or(|v| v != "0")) { return None; }
+    plan(copies)
+}
+
+fn plan(copies: &[(usize, u64, u64)]) -> Option<Vec<CopyPart>> {
+    let mut covered: HashMap<usize, BTreeMap<u64, u64>> = HashMap::new();
+    let mut parts = Vec::with_capacity(copies.len());
+    let limit = copies.len().saturating_mul(2).max(16);
+    for (index, &(resource, start, len)) in copies.iter().enumerate().rev() {
+        if len == 0 { continue; }
+        let end = start.checked_add(len)?;
+        let ranges = covered.entry(resource).or_default();
+        let mut at = start;
+        if let Some((_, &past)) = ranges.range(..=start).next_back() {
+            at = at.max(past);
+        }
+        for (&a, &b) in ranges.range(start..end) {
+            if at >= end { break; }
+            if a > at {
+                parts.push(CopyPart { index, skip: at - start, len: a - at });
+            }
+            at = at.max(b);
+        }
+        if at < end {
+            parts.push(CopyPart { index, skip: at - start, len: end - at });
+        }
+        if parts.len() > limit { return None; }
+        // Merge this interval into the disjoint set of covered bytes.
+        let mut a = start;
+        let mut b = end;
+        if let Some((&previous, &past)) = ranges.range(..=a).next_back() {
+            if past >= a { a = previous; b = b.max(past); }
+        }
+        // Existing ranges are disjoint and non-touching, so only entries
+        // starting at or before this end can become part of this union.
+        let joined: Vec<_> = ranges.range(a..=b).map(|(&x, &y)| (x, y)).collect();
+        for (x, y) in joined {
+            ranges.remove(&x);
+            b = b.max(y);
+        }
+        ranges.insert(a, b);
+    }
+    parts.sort_unstable_by_key(|p| (copies[p.index].0, copies[p.index].1 + p.skip));
+    Some(parts)
+}
+
+static COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) fn copy_counts(requests: u64, bytes: u64, recorded: u64, sent: u64) {
+    for (counter, value) in COPIES.iter().zip([requests, bytes, recorded, sent]) {
+        counter.fetch_add(value, Relaxed);
+    }
+}
+
+static BARRIERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+pub(crate) fn barrier_counts(global: u64, native: u64) {
+    BARRIERS[0].fetch_add(global, Relaxed);
+    BARRIERS[1].fetch_add(native, Relaxed);
+}
+pub(crate) fn report(frames: f64) {
+    let b = BARRIERS.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
+    if b[0] != 0.0 || b[1] != 0.0 {
+        tracing::debug!(global = b[0], native = b[1], "resource plan: barriers per frame");
+    }
+    let c = COPIES.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
+    if c[0] != 0.0 {
+        tracing::debug!(requested = c[0], requested_mb = c[1] / 1e6,
+            recorded = c[2], recorded_mb = c[3] / 1e6,
+            "resource plan: copy requests and recorded commands per frame");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watches_are_exact_and_survive_shared_slots() {
+        let mut w = WatchIndex::default();
+        w.insert((10, 20), 1);
+        w.insert((10, 20), 2);
+        w.insert((20, 40), 3);
+        w.insert((0, 100 * PAGE), 4);
+        w.remove((10, 20), 1);
+        let mut out = vec![];
+        w.affected(&[(15, 20), (20 + PAGE, 21 + PAGE)], &mut out);
+        out.sort_unstable();
+        assert_eq!(out, vec![2, 4]);
+        w.remove((10, 20), 2);
+        out.clear();
+        w.affected(&[(15, 20)], &mut out);
+        assert_eq!(out, vec![4]);
+    }
+
+    #[test]
+    fn many_overlap_patterns_match_byte_reference() {
+        let mut seed = 0x7ab5_0123_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 32
+        };
+        for _ in 0..2000 {
+            let copies: Vec<_> = (0..(next() % 64))
+                .map(|_| ((next() % 4) as usize, next() % 96, next() % 32 + 1))
+                .collect();
+            let Some(parts) = plan(&copies) else { continue };
+            let mut reference = BTreeMap::new();
+            for (i, &(resource, start, len)) in copies.iter().enumerate() {
+                for at in start..start + len {
+                    reference.insert((resource, at), i);
+                }
+            }
+            let mut actual = BTreeMap::new();
+            for p in parts {
+                let (resource, start, len) = copies[p.index];
+                assert!(p.len > 0 && p.skip + p.len <= len);
+                for at in start + p.skip..start + p.skip + p.len {
+                    assert!(actual.insert((resource, at), p.index).is_none());
+                }
+            }
+            assert_eq!(actual, reference);
+        }
+        assert!(plan(&[(1, u64::MAX, 1)]).is_none());
+    }
+
+    #[test]
+    fn copies_keep_last_byte_writer_and_separate_destinations() {
+        let c = [(1, 0, 10), (1, 3, 4), (2, 3, 4), (1, 6, 8), (1, 0, 1)];
+        let parts = plan(&c).unwrap();
+        let mut expected = BTreeMap::new();
+        let mut actual = BTreeMap::new();
+        for (i, &(resource, start, len)) in c.iter().enumerate() {
+            for at in start..start + len { expected.insert((resource, at), i); }
+        }
+        for p in parts {
+            let (resource, start, _) = c[p.index];
+            for at in start + p.skip..start + p.skip + p.len {
+                assert!(actual.insert((resource, at), p.index).is_none());
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+}

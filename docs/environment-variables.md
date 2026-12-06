@@ -67,3 +67,11 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
 | `LARP_D3D12_DEBUG` | `0`, `1` | `0` | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). |
+
+## Personal build 4 resource preparation
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `LARP_VERIFY_RESOURCE_EVENTS` | `0`, `1` | `0` | Re-enable expensive diagnostic descriptor sweeps, repeat checks, object/ring hashes and detailed barrier/layout auditing. Performance counters and mandatory invalidation remain enabled. |
+| `LARP_COPY_PLAN` | `0`, `1` | `1` | Consolidate overlapping immutable upload snapshots and merge contiguous copy commands. `0` restores the previous ordered copy-run scheduler (adjacent commands may still merge). |
+| `LARP_NATIVE_BARRIERS` | `0`, `1` | `1` | Resource-scoped shader barriers only for complete standalone groups on exact canonical GPU-only WC allocations. `0` retains global barriers. |

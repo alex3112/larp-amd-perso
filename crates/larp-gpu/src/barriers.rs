@@ -81,7 +81,7 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE, D3D12_BARRIER_TYPE_BUFFER, D3D12_BUFFER_BARRIER,
     D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
@@ -184,6 +184,7 @@ struct TextureRecord {
 const ALL_SUBRESOURCES: u32 = u32::MAX;
 const _: () = assert!(size_of::<Group>() == 16);
 const _: () = assert!(size_of::<BufferRecord>() == 40);
+const _: () = assert!(size_of::<BufferRecord>() == size_of::<D3D12_BUFFER_BARRIER>());
 const _: () = assert!(size_of::<TextureRecord>() == 64);
 const _: () = assert!(size_of::<Global>() == size_of::<D3D12_GLOBAL_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>());
@@ -556,6 +557,8 @@ fn layout_name(layout: u32) -> String {
 pub(crate) struct Read {
     /// Entries kept, as global barriers, in the title's order.
     pub(crate) kept: Vec<Global>,
+    native: Vec<BufferRecord>,
+    native_copies: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     /// Entries dropped: SyncBefore NONE; SyncAfter NONE (SyncBefore not).
     pub(crate) dropped: [u32; 2],
     /// Whether a kept entry orders execute-indirect after it
@@ -600,6 +603,8 @@ pub(crate) struct Read {
 /// outside the title's mappings, become [`FULL`] (counted).
 pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
+    read.native.clear();
+    read.native_copies.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
     read.widened = 0;
@@ -621,14 +626,15 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        // The detailed diagnostic maps used to serialize all recording
+        // threads throughout barrier translation, even for an ordinary
+        // benchmark. Aggregate counters below do not need either lock.
         #[cfg(feature = "diagnostics")]
-        let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
+        let verify = crate::resource_plan::verify_events();
         #[cfg(feature = "diagnostics")]
-        let pairs = pairs.get_or_insert_with(Default::default);
+        let mut pairs = verify.then(|| stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner()));
         #[cfg(feature = "diagnostics")]
-        let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        let objects = objects.get_or_insert_with(Default::default);
+        let mut objects = verify.then(|| stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner()));
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -644,14 +650,23 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
+                    // Only convert a complete standalone buffer group.
+                    // Mixed groups keep their original ordering semantics.
+                    let native = count == 1 && records.iter().all(|r| read.native_buffer(r));
+                    if !native {
+                        read.native.clear();
+                        read.native_copies.clear();
+                    }
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
-                        {
-                            *pairs.entry(g).or_insert(0) += 1;
-                            *objects.entry(r.resource).or_insert(0) += 1;
+                        if let (Some(pairs), Some(objects)) = (&mut pairs, &mut objects) {
+                            *pairs.get_or_insert_with(Default::default).entry(g).or_insert(0) += 1;
+                            *objects.get_or_insert_with(Default::default).entry(r.resource).or_insert(0) += 1;
                         }
-                        read.take(g);
+                        if !native {
+                            read.take(g);
+                        }
                     }
                 }
                 GROUP_TEXTURE => {
@@ -663,8 +678,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
                     for r in records {
                         #[cfg(feature = "diagnostics")]
-                        {
-                            *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
+                        if let Some(pairs) = &mut pairs {
+                            *pairs.get_or_insert_with(Default::default).entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
                             if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
                                 read.ranged_named.push(r.resource);
                             } else if let Some(t) = read.told.iter_mut().find(|t| t.0 == r.resource) {
@@ -692,7 +707,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         stats::add(stats::CALLS, 1);
         stats::add(stats::TEXTURES_PASSED, read.textures.len() as u64);
         stats::add(stats::TEXTURES_REFUSED, u64::from(read.refused));
-        if read.kept.is_empty() && read.textures.is_empty() {
+        if read.kept.is_empty() && read.textures.is_empty() && read.native.is_empty() {
             stats::add(stats::EMPTY_CALLS, 1);
         }
         if read.orders_indirect {
@@ -702,6 +717,36 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 }
 
 impl Read {
+    /// A complete standalone group of exact, GPU-only native allocations.
+    /// No indirect, copy, depth, alias or widened access is narrowed.
+    fn native_buffer(&mut self, r: &BufferRecord) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("LARP_NATIVE_BARRIERS").is_none_or(|v| v != "0")) {
+            return false;
+        }
+        let g = Global { sync: r.sync, access: r.access };
+        const ACCESS: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE;
+        const SYNC: u32 = SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING | 0x8 | 0x10;
+        if !g.known() || g.access[0] & ACCESS_UNORDERED_ACCESS == 0
+            || g.access.iter().any(|&a| a == 0 || a & !ACCESS != 0)
+            || g.sync.iter().any(|&s| s == 0 || s & !SYNC != 0)
+            || g.orders_indirect()
+        {
+            return false;
+        }
+        let Some(copy) = crate::shadow::native_barrier_owner(r.resource) else { return false };
+        let (_, len) = copy.span();
+        if r.offset >= len || (r.size != u64::MAX && r.offset.checked_add(r.size).is_none_or(|end| end > len)) {
+            return false;
+        }
+        self.native.push(BufferRecord {
+            sync: g.sync, access: g.access, resource: copy.buffer.as_raw() as usize,
+            offset: 0, size: u64::MAX,
+        });
+        self.native_copies.push(copy);
+        true
+    }
+
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
     /// that stands between them and the fetch: SyncAfter EXECUTE_INDIRECT gets
@@ -984,13 +1029,25 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
+    record_resources(list7, globals, textures, &[]);
+}
+
+fn record_resources(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture], buffers: &[BufferRecord]) {
+    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
         groups[count] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: globals.len() as u32,
             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+        };
+        count += 1;
+    }
+    if !buffers.is_empty() {
+        groups[count] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buffers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr().cast() },
         };
         count += 1;
     }
@@ -1026,12 +1083,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.host_access();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
-            let recorded = if read.kept.is_empty() && read.textures.is_empty() {
+            let recorded = if read.kept.is_empty() && read.textures.is_empty() && read.native.is_empty() {
                 "nothing recorded".to_owned()
             } else {
                 format!(
-                    "one Barrier call of {} global and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
+                    "one Barrier call of {} global, {} native buffer and {} texture barriers ({} twins given their depth textures, {} depth textures their twins)",
                     read.kept.len(),
+                    read.native.len(),
                     read.textures.len(),
                     read.twins.iter().filter(|t| t.0).count(),
                     read.twins.iter().filter(|t| !t.0).count(),
@@ -1047,10 +1105,14 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
-        if !(read.kept.is_empty() && read.textures.is_empty()) {
+        for copy in &read.native_copies {
+            list.hold_copy(copy);
+        }
+        if !(read.kept.is_empty() && read.textures.is_empty() && read.native.is_empty()) {
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            crate::resource_plan::barrier_counts(read.kept.len() as u64, read.native.len() as u64);
+            record_resources(&list.list7, &read.kept, &read.textures, &read.native);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1061,6 +1123,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.native.clear();
+        read.native_copies.clear();
         read.orders_indirect
     })
 }
@@ -1147,6 +1211,9 @@ fn marks(list: &HostList) -> std::sync::MutexGuard<'_, Marks> {
 /// as named by the range: the call's order between the two is not kept.)
 #[cfg(feature = "diagnostics")]
 fn stated(list: &HostList, read: &Read) {
+    if !crate::resource_plan::verify_events() {
+        return;
+    }
     if read.told.is_empty() && read.ranged_named.is_empty() {
         return;
     }
@@ -1214,6 +1281,9 @@ fn layout_holds(layout: u32) -> u32 {
 /// (`gctx_barrier_record_transition`'s first uses).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn used(list: &HostList, resource: usize, wanted: u32, at: &'static std::panic::Location<'static>) {
+    if !crate::resource_plan::verify_events() {
+        return;
+    }
     use stats::Moved;
     let site = (at.file(), at.line());
     let said = {
@@ -1233,6 +1303,9 @@ pub(crate) fn used(list: &HostList, resource: usize, wanted: u32, at: &'static s
 /// say is kept for the lists after it ([`stats::NAMED`]).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn submitted(list: &HostList) {
+    if !crate::resource_plan::verify_events() {
+        return;
+    }
     use stats::Moved;
     let (pending, stated) = {
         let mut marks = marks(list);
@@ -1469,12 +1542,10 @@ pub(crate) mod stats {
         let mut objects: Vec<(usize, u64)> = objects.into_iter().collect();
         objects.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let most = objects.first().map_or_else(
-            || "none".to_owned(),
-            |&(object, n)| {
-                let size = crate::resource::buffer_bytes(object as crate::object::This)
-                    .map_or_else(|| "not a title buffer now".to_owned(), |(_, size)| format!("{size:#x} bytes"));
-                format!("{:.1} name the most-named object {object:#x} ({size})", n as f64 / frames)
-            },
+            || if crate::resource_plan::verify_events() { "none".to_owned() } else { "detailed verification off".to_owned() },
+            // The address is a historical diagnostic identifier, not a
+            // live resource reference. Never dereference it at report time.
+            |&(object, n)| format!("{:.1} name the most-named object {object:#x}", n as f64 / frames),
         );
         let others: u64 = objects.iter().skip(1).map(|&(_, n)| n).sum();
         tracing::debug!(

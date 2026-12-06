@@ -300,6 +300,7 @@ fn copy_runs(copies: &[(usize, u64, u64)]) -> Vec<Vec<usize>> {
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::resource_plan::report(frames);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -6172,7 +6173,21 @@ impl Host {
             return;
         }
         let places: Vec<(usize, u64, u64)> = copies.iter().map(|c| (c.to.as_raw() as usize, c.at, c.len)).collect();
-        for run in copy_runs(&places) {
+        // All destinations within this call are non-aliasing buffers, and
+        // all sources are immutable staging snapshots. There is no reader
+        // between runs. Resolve overlapping writes before recording.
+        let planned = crate::resource_plan::copy_plan(&places);
+        let runs: Vec<Vec<crate::resource_plan::CopyPart>> = match planned {
+            Some(parts) => vec![parts],
+            None => copy_runs(&places).into_iter().map(|run| run.into_iter().map(|index|
+                crate::resource_plan::CopyPart { index, skip: 0, len: copies[index].len }).collect()).collect(),
+        };
+        let mut recorded = 0u64;
+        let mut sent_bytes = 0u64;
+        for run in runs {
+            if run.is_empty() {
+                continue;
+            }
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -6180,8 +6195,37 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    for copy in run.iter().map(|&i| &copies[i]) {
-                        list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
+                    // Merge adjacent pieces when they name contiguous bytes
+                    // in the same source and destination resource.
+                    let mut merged: Option<(usize, u64, u64)> = None;
+                    for part in &run {
+                        let copy = &copies[part.index];
+                        let at = copy.at + part.skip;
+                        let offset = copy.offset + part.skip;
+                        if let Some((i, skip, len)) = merged {
+                            let old = &copies[i];
+                            if old.class as usize == copy.class as usize
+                                && old.to == copy.to && old.from == copy.from
+                                && old.at + skip + len == at && old.offset + skip + len == offset
+                            {
+                                merged = Some((i, skip, len + part.len));
+                                continue;
+                            }
+                            list.CopyBufferRegion(&old.to, old.at + skip, &old.from, old.offset + skip, len);
+                            COPY_COUNTS[2 * old.class as usize].fetch_add(1, Ordering::Relaxed);
+                            COPY_COUNTS[2 * old.class as usize + 1].fetch_add(len, Ordering::Relaxed);
+                            recorded += 1;
+                            sent_bytes += len;
+                        }
+                        merged = Some((part.index, part.skip, part.len));
+                    }
+                    if let Some((i, skip, len)) = merged {
+                        let copy = &copies[i];
+                        list.CopyBufferRegion(&copy.to, copy.at + skip, &copy.from, copy.offset + skip, len);
+                        COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
+                        COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(len, Ordering::Relaxed);
+                        recorded += 1;
+                        sent_bytes += len;
                     }
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -6192,13 +6236,10 @@ impl Host {
                 fail(format_args!("copies could not be sent on the copy queue ({e})"));
             }
             keep_copy(number, (lease, list));
-            for copy in run.iter().map(|&i| &copies[i]) {
-                COPY_COUNTS[2 * copy.class as usize].fetch_add(1, Ordering::Relaxed);
-                COPY_COUNTS[2 * copy.class as usize + 1].fetch_add(copy.len, Ordering::Relaxed);
-            }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+        crate::resource_plan::copy_counts(copies.len() as u64, copies.iter().map(|c| c.len).sum(), recorded, sent_bytes);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
