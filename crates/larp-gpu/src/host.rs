@@ -753,6 +753,124 @@ pub(crate) fn retire<T: 'static>(object: T) {
         .push((started, Retired(Box::new(object))));
 }
 
+/// Only release-only objects may take this route. Their destruction must
+/// not publish title-visible completion events or recycle live list state.
+/// The existing retirement fence remains the sole authority: the wrapper
+/// is dropped by retire/bury only after all submissions it names finish.
+struct ReleaseJob {
+    bytes: usize,
+    _object: Box<dyn std::any::Any + Send>,
+}
+
+struct ReleaseAfterFence(Option<ReleaseJob>);
+
+impl Drop for ReleaseAfterFence {
+    fn drop(&mut self) {
+        if let Some(job) = self.0.take() {
+            if let Some(tx) = release_worker() {
+                if let Err(job) = try_queue_release(tx, &REAPER_BYTES, job) {
+                    drop(job);
+                }
+            } else {
+                drop(job);
+            }
+        }
+    }
+}
+
+const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Reserve the byte budget before publishing the job. A full or disconnected
+/// queue returns the job to its caller for synchronous destruction. The
+/// worker releases its reservation only after destruction completes.
+fn try_queue_release(
+    tx: &std::sync::mpsc::SyncSender<ReleaseJob>,
+    queued: &std::sync::atomic::AtomicUsize,
+    job: ReleaseJob,
+) -> Result<(), ReleaseJob> {
+    let bytes = job.bytes;
+    if queued.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        used.checked_add(bytes).filter(|total| *total <= REAPER_BYTE_BUDGET)
+    }).is_err() {
+        return Err(job);
+    }
+    match tx.try_send(job) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full(job) | std::sync::mpsc::TrySendError::Disconnected(job)) => {
+            queued.fetch_sub(bytes, Ordering::AcqRel);
+            Err(job)
+        }
+    }
+}
+
+fn release_worker() -> Option<&'static std::sync::mpsc::SyncSender<ReleaseJob>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<ReleaseJob>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        if std::env::var_os("LARP_OPT_RELEASE_HELD").is_some_and(|v| v == "0") {
+            return None;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ReleaseJob>(64);
+        std::thread::Builder::new().name("larp-reaper".into()).spawn(move || {
+            // SAFETY: the pseudo handle refers to this worker thread.
+            unsafe {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            while let Ok(job) = rx.recv() {
+                let bytes = job.bytes;
+                drop(job);
+                REAPER_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }).ok().map(|_| tx)
+    }).as_ref()
+}
+
+pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
+    retire(ReleaseAfterFence(Some(ReleaseJob { bytes, _object: Box::new(object) })));
+}
+
+#[cfg(test)]
+mod release_queue_tests {
+    use super::*;
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    struct Probe(Arc<AtomicUsize>);
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn job(bytes: usize, drops: &Arc<AtomicUsize>) -> ReleaseJob {
+        ReleaseJob { bytes, _object: Box::new(Probe(drops.clone())) }
+    }
+
+    #[test]
+    fn release_queue_is_bounded_and_falls_back_without_losing_objects() {
+        let queued = AtomicUsize::new(0);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        assert!(try_queue_release(&tx, &queued, job(16, &drops)).is_ok());
+        assert_eq!(queued.load(Ordering::Relaxed), 16);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        assert!(try_queue_release(&tx, &queued, job(32, &drops)).is_err());
+        assert_eq!(queued.load(Ordering::Relaxed), 16);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        let received = rx.recv().unwrap();
+        let bytes = received.bytes;
+        drop(received);
+        queued.fetch_sub(bytes, Ordering::Relaxed);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
+        assert!(try_queue_release(&tx, &queued, job(REAPER_BYTE_BUDGET + 1, &drops)).is_err());
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+        drop(rx);
+        assert!(try_queue_release(&tx, &queued, job(16, &drops)).is_err());
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+        assert_eq!(drops.load(Ordering::Relaxed), 4);
+    }
+}
+
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     let done: Vec<(u64, Retired)> = {
@@ -4126,13 +4244,16 @@ impl ReadSettle {
     }
 }
 
-/// With the present sent ahead ([`late`]): at least this many
-/// milliseconds between the settles made so that the sweep finds nothing
-/// in the air. Each settles every flight, with the card's work and the
-/// copy-back still to wait for: one run (3.6 frames a second) made 0.2 a
-/// frame, 15 ms a frame of waiting. A longer time keeps idle host objects
-/// (copies of windows) that long before they are let go.
+/// With present sent ahead, the maximum time between maintenance sweeps.
+/// Normal sweeps do not drain flights. Staged views remain protected by
+/// the serial of every live recording/submitted list; idle shadows are
+/// removed under LOOSE only with no other owner and retired by fence.
 const SWEEP_SETTLE_MS: u64 = 5000;
+
+fn async_sweep() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_ASYNC_SWEEP").is_none_or(|v| v != "0"))
+}
 
 /// What the flights in the air may write ([`Line`]'s `written` and
 /// `by_copy`) as they were last changed, written under the line's lock
@@ -8585,15 +8706,18 @@ impl Host {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            #[cfg(feature = "diagnostics")]
-            let waiting = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_SYNC);
-            #[cfg(feature = "diagnostics")]
-            {
-                READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
-                READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            // The serial order protects staged slots even across unsubmitted
+            // lists; retire_release protects idle shadow destruction by the
+            // existing completion fence. Preserve the old path for bisecting.
+            if !async_sweep() {
+                #[cfg(feature = "diagnostics")]
+                let waiting = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_SYNC);
+                #[cfg(feature = "diagnostics")]
+                {
+                    READ_SETTLES[6].fetch_add(1, Ordering::Relaxed);
+                    READ_SETTLES[7].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
             }
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);

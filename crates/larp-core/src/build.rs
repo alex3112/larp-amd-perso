@@ -10,7 +10,7 @@ macro_rules! personal_build {
     };
 }
 
-personal_build!(5);
+personal_build!(6);
 
 #[cfg(test)]
 mod tests {

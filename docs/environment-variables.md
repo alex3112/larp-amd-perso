@@ -75,3 +75,11 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_VERIFY_RESOURCE_EVENTS` | `0`, `1` | `0` | Re-enable expensive diagnostic descriptor sweeps, repeat checks, object/ring hashes, placed-texture filler tracking and detailed barrier/layout auditing. Performance counters and mandatory invalidation remain enabled. |
 | `LARP_COPY_PLAN` | `0`, `1` | `1` | Consolidate overlapping immutable upload snapshots and merge contiguous copy commands. `0` restores the previous ordered copy-run scheduler (adjacent commands may still merge). |
 | `LARP_NATIVE_BARRIERS` | `0`, `1` | `1` | Resource-scoped shader barriers only for complete standalone groups on exact canonical GPU-only WC allocations. `0` retains global barriers. |
+
+## Personal build 6 GPU hitches and retirement
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `LARP_ASYNC_SWEEP` | `0`, `1` | `1` | Run periodic maintenance without forcing every GPU flight to land. `0` restores the old five-second settle. |
+| `LARP_OPT_RELEASE_HELD` | `0`, `1` | `1` | Reap release-only idle shadows off the submitting/landing thread after their retirement fence. The queue is bounded to 64 jobs and 64 MiB of estimated retained shadow bytes; saturation falls back to inline release. `0` disables the worker. |
+| `LARP_RT_TARGETED_BARRIERS` | `0`, `1` | `1` | Use resource-scoped RT copy and instance-batch UAV barriers where dependencies are known. Keep the first instance decode's global dependency and all unproven build barriers. `0` restores the original global barriers. |
