@@ -635,6 +635,21 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         let mut pairs = verify.then(|| stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner()));
         #[cfg(feature = "diagnostics")]
         let mut objects = verify.then(|| stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner()));
+        // A whole call of buffer groups can use native barriers when every
+        // entry has the exact standalone-owner proof. Do not mix the
+        // native path with unknown, texture, alias or widened barriers.
+        let all_native = !groups.is_empty()
+            && groups.iter().all(|g| g.kind == GROUP_BUFFER && !g.records.is_null()
+                && g.count > 0 && g.count <= MOST_RECORDS)
+            && groups.iter().all(|group| {
+            // SAFETY: validated buffer group, as in the main loop.
+            let records = unsafe { std::slice::from_raw_parts(group.records.cast::<BufferRecord>(), group.count as usize) };
+            records.iter().all(|r| read.native_buffer(r))
+        });
+        if !all_native {
+            read.native.clear();
+            read.native_copies.clear();
+        }
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -650,13 +665,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::BUFFER_ENTRIES, u64::from(group.count));
-                    // Only convert a complete standalone buffer group.
-                    // Mixed groups keep their original ordering semantics.
-                    let native = count == 1 && records.iter().all(|r| read.native_buffer(r));
-                    if !native {
-                        read.native.clear();
-                        read.native_copies.clear();
-                    }
+                    let native = all_native;
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
@@ -717,7 +726,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 }
 
 impl Read {
-    /// A complete standalone group of exact, GPU-only native allocations.
+    /// Exact, GPU-only native allocations in an all-buffer call.
     /// No indirect, copy, depth, alias or widened access is narrowed.
     fn native_buffer(&mut self, r: &BufferRecord) -> bool {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -726,7 +735,7 @@ impl Read {
         }
         let g = Global { sync: r.sync, access: r.access };
         const ACCESS: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE;
-        const SYNC: u32 = SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING | 0x8 | 0x10;
+        const SYNC: u32 = SYNC_ALL | SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING | 0x8 | 0x10;
         if !g.known() || g.access[0] & ACCESS_UNORDERED_ACCESS == 0
             || g.access.iter().any(|&a| a == 0 || a & !ACCESS != 0)
             || g.sync.iter().any(|&s| s == 0 || s & !SYNC != 0)
@@ -739,8 +748,14 @@ impl Read {
         if r.offset >= len || (r.size != u64::MAX && r.offset.checked_add(r.size).is_none_or(|end| end > len)) {
             return false;
         }
+        let resource = copy.buffer.as_raw() as usize;
+        // Two different barriers of the same host buffer would overlap in
+        // the one native group. Keep the original global path for that call.
+        if let Some(prior) = self.native.iter().find(|b| b.resource == resource) {
+            return prior.sync == g.sync && prior.access == g.access;
+        }
         self.native.push(BufferRecord {
-            sync: g.sync, access: g.access, resource: copy.buffer.as_raw() as usize,
+            sync: g.sync, access: g.access, resource,
             offset: 0, size: u64::MAX,
         });
         self.native_copies.push(copy);
@@ -1081,6 +1096,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        // Adjacent identical global barriers in the single recorded group
+        // have no intervening commands. Keep all differing barriers and
+        // the original order, including texture transitions.
+        let before = read.kept.len();
+        read.kept.dedup();
+        crate::resource_plan::barriers_joined((before - read.kept.len()) as u64);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() && read.native.is_empty() {

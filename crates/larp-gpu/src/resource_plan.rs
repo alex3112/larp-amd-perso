@@ -135,6 +135,15 @@ fn plan_by(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Option<Vec<Cop
                 let (resource, start, len) = get(i);
                 if len != 0 { items.push((resource, start, start.checked_add(len)?, i)); }
             }
+            // Announcements already in nonoverlapping destination order
+            // need no sorting or interval subtraction.
+            if items.windows(2).all(|w| w[0].0 < w[1].0
+                || (w[0].0 == w[1].0 && w[0].2 <= w[1].1))
+            {
+                return Some(items.iter().map(|&(_, start, end, index)| CopyPart {
+                    index, skip: 0, len: end - start,
+                }).collect());
+            }
             items.sort_unstable_by_key(|&(resource, start, _, _)| (resource, start));
             let mut parts = Vec::with_capacity(items.len());
             let limit = n.saturating_mul(2).max(16);
@@ -148,6 +157,11 @@ fn plan_by(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Option<Vec<Cop
                     last += 1;
                 }
                 if last == first + 1 {
+                    parts.push(CopyPart { index, skip: 0, len: end - start });
+                } else if items[first..last].iter().all(|x| x.1 == start && x.2 == end) {
+                    // Repeated snapshots of the very same span: the last
+                    // announcement is its complete last-byte writer.
+                    let index = items[first..last].iter().map(|x| x.3).max()?;
                     parts.push(CopyPart { index, skip: 0, len: end - start });
                 } else {
                     covered.clear();
@@ -191,6 +205,17 @@ fn plan_by(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Option<Vec<Cop
     })
 }
 
+static SAVED_WORK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub(crate) fn table_reused(entries: u64) {
+    SAVED_WORK[0].fetch_add(1, Relaxed);
+    SAVED_WORK[1].fetch_add(entries, Relaxed);
+}
+pub(crate) fn empty_list_omitted() { SAVED_WORK[2].fetch_add(1, Relaxed); }
+pub(crate) fn heap_copy_joined() { SAVED_WORK[3].fetch_add(1, Relaxed); }
+pub(crate) fn barriers_joined(n: u64) {
+    if n != 0 { SAVED_WORK[4].fetch_add(n, Relaxed); }
+}
+
 static COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub(crate) fn copy_counts(requests: u64, bytes: u64, recorded: u64, sent: u64) {
     for (counter, value) in COPIES.iter().zip([requests, bytes, recorded, sent]) {
@@ -204,6 +229,10 @@ pub(crate) fn barrier_counts(global: u64, native: u64) {
     BARRIERS[1].fetch_add(native, Relaxed);
 }
 pub(crate) fn report(frames: f64) {
+    let [tables, entries, empty_lists, heap_joins, barrier_joins] =
+        SAVED_WORK.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
+    tracing::debug!(tables, entries, empty_lists, heap_joins, barrier_joins,
+        "resource plan: recording work eliminated per frame");
     let b = BARRIERS.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
     if b[0] != 0.0 || b[1] != 0.0 {
         tracing::debug!(global = b[0], native = b[1], "resource plan: barriers per frame");
@@ -267,6 +296,21 @@ mod tests {
             assert_eq!(actual, reference);
         }
         assert!(plan(&[(1, u64::MAX, 1)]).is_none());
+    }
+
+    #[test]
+    fn packed_disjoint_and_repeated_spans_keep_exact_last_writer() {
+        let c = [(1, 0, 3), (1, 3, 5), (2, 0, 1)];
+        assert_eq!(plan(&c).unwrap(), vec![
+            CopyPart { index: 0, skip: 0, len: 3 },
+            CopyPart { index: 1, skip: 0, len: 5 },
+            CopyPart { index: 2, skip: 0, len: 1 },
+        ]);
+        let c = [(1, 8, 7), (2, 8, 7), (1, 8, 7), (1, 8, 7)];
+        assert_eq!(plan(&c).unwrap(), vec![
+            CopyPart { index: 3, skip: 0, len: 7 },
+            CopyPart { index: 1, skip: 0, len: 7 },
+        ]);
     }
 
     #[test]

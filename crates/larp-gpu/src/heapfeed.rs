@@ -192,6 +192,7 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    pieces: u32,
 }
 
 /// The card buffer and what it is of.
@@ -235,7 +236,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    staging: Staging::new_packed("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -319,6 +320,26 @@ fn take(src: usize, dst: *mut u8, len: usize) {
 }
 
 impl Feed {
+    /// Fold consecutive announcements only if their destination AND
+    /// immutable source bytes are contiguous. Never span a gap, overlap,
+    /// another arena, or a submission boundary.
+    fn push_queued(&mut self, q: Queued) {
+        if let Some(last) = self.queued.last_mut()
+            && last.arena.is_some() && last.arena == q.arena
+            && last.buffer == q.buffer
+            && last.at.checked_add(last.len) == Some(q.at)
+            && last.offset.checked_add(last.len) == Some(q.offset)
+            && let Some(len) = last.len.checked_add(q.len)
+            && let Some(pieces) = last.pieces.checked_add(q.pieces)
+        {
+            last.len = len;
+            last.pieces = pieces;
+            crate::resource_plan::heap_copy_joined();
+        } else {
+            self.queued.push(q);
+        }
+    }
+
     /// Title bytes `[from, to)` of the heap into upload memory, and their
     /// copy queued, in this one section of the feed's lock. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
@@ -337,12 +358,12 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            self.push_queued(Queued { buffer, offset, arena, at: (from - start) as u64, len, pieces: 1 });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        self.push_queued(Queued { buffer, offset, arena, at: (from - start) as u64, len, pieces: 1 });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -1610,7 +1631,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
-            feed.staging.taken(q.arena, number);
+            feed.staging.taken_many(q.arena, number, q.pieces);
         }
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone())

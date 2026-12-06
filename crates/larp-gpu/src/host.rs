@@ -2029,6 +2029,9 @@ pub(crate) struct HostList {
     pub(crate) list7: ID3D12GraphicsCommandList7,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// True unless a title reset and the explicitly state-only entrypoints
+    /// prove that no work has been recorded. Unknown/internal lists fail closed.
+    may_record_work: std::sync::atomic::AtomicBool,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
@@ -6425,6 +6428,7 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
+                may_record_work: std::sync::atomic::AtomicBool::new(true),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
@@ -6827,6 +6831,7 @@ impl Host {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.at, c.len)
         });
+        let ordered = planned.is_some();
         let mut runs: Vec<Vec<crate::resource_plan::CopyPart>> = match planned {
             Some(parts) => vec![parts],
             None => copy_runs(copies).into_iter().map(|run| run.into_iter().map(|index|
@@ -6836,10 +6841,13 @@ impl Host {
         let mut local = [0u64; 2 * COPY_CLASSES];
         let emit = |list: &ID3D12GraphicsCommandList, run: &mut [crate::resource_plan::CopyPart],
                     local: &mut [u64; 2 * COPY_CLASSES]| {
-            if opt && run.len() > 2 {
+            // The interval planner already returns disjoint parts in
+            // destination order; adjacent mergeable parts are necessarily
+            // adjacent in this order, irrespective of source identity.
+            if opt && !ordered && run.len() > 2 {
                 run.sort_unstable_by_key(|p| {
                     let c = &copies[p.index];
-                    (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at + p.skip)
+                    (c.to.as_raw() as usize, c.at + p.skip)
                 });
             }
             let mut merged: Option<(usize, u64, u64)> = None;
@@ -9468,6 +9476,8 @@ impl Host {
                     }
                 }
             }
+            // Decide before CPU steps consume any of the evidence of work.
+            let omit_execution = list.can_omit_execution();
             list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
@@ -9495,7 +9505,11 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                if omit_execution {
+                    crate::resource_plan::empty_list_omitted();
+                } else {
+                    lists.push(list.list.cast().ok());
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -10297,6 +10311,7 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.may_record_work.store(true, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -10762,6 +10777,31 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    /// A reset through the title's list entrypoint proves a fresh recording.
+    pub(crate) fn begin_state_only(&self) {
+        self.may_record_work.store(false, Ordering::Relaxed);
+    }
+
+    /// Any entrypoint not explicitly proven state-only revokes that proof.
+    pub(crate) fn may_work(&self) {
+        if !self.may_record_work.load(Ordering::Relaxed) {
+            self.may_record_work.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn can_omit_execution(&self) -> bool {
+        if self.may_record_work.load(Ordering::Relaxed)
+            || larp_tracy::ON || crate::cardzones::times()
+            || self.ends_at_write() || self.repeat().again
+            || self.hudless() != 0
+        {
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        if timing() { return false; }
+        self.untouched()
     }
 
     /// Whether nothing recorded since the list was opened does any work:

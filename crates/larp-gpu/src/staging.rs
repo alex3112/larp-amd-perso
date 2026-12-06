@@ -65,6 +65,7 @@ pub(crate) struct Staging {
     current: Option<usize>,
     /// The name its arenas are given on the host.
     name: &'static str,
+    alignment: u64,
     /// Told of every upload buffer made: whether an arena, and its bytes.
     made: fn(bool, u64),
 }
@@ -78,7 +79,14 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, name, alignment: 16, made }
+    }
+
+    /// The heap uses byte-addressed CopyBufferRegion exclusively. Pack
+    /// its source snapshots without padding; no root view or texture
+    /// footprint may use these pieces.
+    pub(crate) const fn new_packed(name: &'static str, made: fn(bool, u64)) -> Staging {
+        Staging { arenas: Vec::new(), current: None, name, alignment: 1, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -91,7 +99,7 @@ impl Staging {
         if len > ARENA_PIECE_MOST {
             return Err(want(true));
         }
-        let piece = len.max(1).next_multiple_of(16);
+        let piece = len.max(1).next_multiple_of(self.alignment);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             let finished = crate::host::finished();
             let current = self.current;
@@ -128,7 +136,7 @@ impl Staging {
             return Err(made);
         }
         self.arenas.push(Arena { buffer: made.buffer, data: made.data, used: 0, waiting: 0, sent_in: 0 });
-        let piece = len.max(1).next_multiple_of(16);
+        let piece = len.max(1).next_multiple_of(self.alignment);
         if self.current.is_none_or(|i| self.arenas[i].used + piece > ARENA) {
             self.current = Some(self.arenas.len() - 1);
         }
@@ -149,7 +157,7 @@ impl Staging {
         }
     }
 
-    /// A piece of `piece` bytes (on 16) from the current arena, which has
+    /// A piece of `piece` bytes from the current arena, which has
     /// room for it.
     fn cut_current(&mut self, piece: u64) -> Piece {
         let i = self.current.expect("an arena with room is current");
@@ -165,9 +173,15 @@ impl Staging {
     /// submission `number`: the arena is used again once that one has
     /// finished. Nothing for a buffer of its own.
     pub(crate) fn taken(&mut self, arena: Option<usize>, number: u64) {
+        self.taken_many(arena, number, 1);
+    }
+
+    /// All original cuts remain pending until the merged command is taken.
+    pub(crate) fn taken_many(&mut self, arena: Option<usize>, number: u64, pieces: u32) {
         if let Some(i) = arena {
             let a = &mut self.arenas[i];
-            a.waiting = a.waiting.saturating_sub(1);
+            debug_assert!(a.waiting >= pieces);
+            a.waiting = a.waiting.saturating_sub(pieces);
             a.sent_in = a.sent_in.max(number);
         }
     }
