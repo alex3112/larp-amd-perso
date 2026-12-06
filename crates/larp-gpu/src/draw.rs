@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
-use crate::host::HostList;
+use crate::host::{HostList, HeapReadChunk, HeapReadSet, HEAP_READ_SHARDS, heap_read_shard};
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
@@ -556,18 +556,20 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
-                let fresh = crate::shadow::find(address, len);
-                resolved_check::compare(
-                    asker.words(),
-                    "the fed heap",
-                    address,
-                    len,
-                    stamp,
-                    None,
-                    Some((fed, address, len)),
-                    fresh.as_ref().map(|f| (f, address, len)),
-                );
+                if crate::resource_plan::verify_events() {
+                    let stamp = crate::descriptor::stage::seq();
+                    let fresh = crate::shadow::find(address, len);
+                    resolved_check::compare(
+                        asker.words(),
+                        "the fed heap",
+                        address,
+                        len,
+                        stamp,
+                        None,
+                        Some((fed, address, len)),
+                        fresh.as_ref().map(|f| (f, address, len)),
+                    );
+                }
             }
             return Some(fed.clone());
         }
@@ -591,17 +593,19 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
-                let fresh = crate::shadow::find(address, len);
-                resolved_check::compare(
-                    asker.words(),
-                    "the draw state's memo",
-                    address,
-                    len,
-                    self.seq,
-                    None,
-                    Some((shadow, address, len)),
-                    fresh.as_ref().map(|f| (f, address, len)),
-                );
+                if crate::resource_plan::verify_events() {
+                    let fresh = crate::shadow::find(address, len);
+                    resolved_check::compare(
+                        asker.words(),
+                        "the draw state's memo",
+                        address,
+                        len,
+                        self.seq,
+                        None,
+                        Some((shadow, address, len)),
+                        fresh.as_ref().map(|f| (f, address, len)),
+                    );
+                }
             }
             shadow.used_again();
             return Some(shadow.clone());
@@ -1542,11 +1546,17 @@ pub(crate) fn drawn() -> u64 {
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
 static FRAME: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(feature = "diagnostics")]
+static FRAME_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+const FRAME_TRACE_LIMIT: u64 = 256;
 
 /// The draws traced since the last call.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn take_frame() -> Vec<String> {
-    std::mem::take(&mut *FRAME.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+    FRAME_TRACE_COUNT.store(0, Ordering::Relaxed);
+    std::mem::take(&mut *frame)
 }
 
 /// Draws, mesh dispatches and dispatches recorded but not run on the host
@@ -1590,6 +1600,8 @@ pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Immutable owner holds, individual refreshes/holds, and rebuilt snapshot shards.
+pub(crate) static HEAP_READ_GROUPS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Of the views looked at, by what named them: the slot was written; a
 /// release ended its view; the host copies of its memory changed; a pass
 /// over every slot (a heap's first, or after more releases or changes than
@@ -1644,7 +1656,12 @@ struct Picks {
     /// refreshes each copy over the span its views cover, and working the
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
-    spans: crate::host::FastMap<usize, Span>,
+    spans: [crate::host::FastMap<usize, Span>; HEAP_READ_SHARDS],
+    /// A snapshot is immutable once published to a command list. Only shards
+    /// whose covered span changed are rebuilt; old snapshots live until the
+    /// lists retaining them are reset.
+    snapshot: std::sync::Arc<HeapReadSet>,
+    dirty: u32,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -1658,7 +1675,31 @@ struct Span {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
+impl Span {
+    fn bounds(&self) -> Option<(u64, u64)> {
+        Some((*self.from.keys().next()?, *self.to.keys().next_back()?))
+    }
+}
+
 impl Picks {
+    fn snapshot(&mut self) -> std::sync::Arc<HeapReadSet> {
+        let dirty = std::mem::take(&mut self.dirty);
+        if dirty != 0 {
+            let snapshot = std::sync::Arc::make_mut(&mut self.snapshot);
+            for (i, spans) in self.spans.iter().enumerate() {
+                if dirty & (1u32 << i) == 0 { continue; }
+                snapshot.chunks[i] = std::sync::Arc::new(HeapReadChunk::new(
+                    spans.values().filter_map(|s| {
+                        let (from, to) = s.bounds()?;
+                        Some((s.shadow.clone(), from, to))
+                    }),
+                ));
+            }
+            HEAP_READ_GROUPS[2].fetch_add(u64::from(dirty.count_ones()), Ordering::Relaxed);
+        }
+        self.snapshot.clone()
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -1666,7 +1707,10 @@ impl Picks {
         }
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if let Some(span) = self.spans.get_mut(&key) {
+            let shard = heap_read_shard(shadow);
+            let spans = &mut self.spans[shard];
+            if let Some(span) = spans.get_mut(&key) {
+                let before = span.bounds();
                 for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
                     if let Some(n) = ends.get_mut(at) {
                         *n -= 1;
@@ -1675,8 +1719,11 @@ impl Picks {
                         }
                     }
                 }
+                if before != span.bounds() {
+                    self.dirty |= 1u32 << shard;
+                }
                 if span.from.is_empty() {
-                    self.spans.remove(&key);
+                    spans.remove(&key);
                 }
                 self.views -= 1;
             }
@@ -1709,13 +1756,18 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
+            let shard = heap_read_shard(shadow);
+            let span = self.spans[shard].entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
                 shadow: shadow.clone(),
                 from: Default::default(),
                 to: Default::default(),
             });
+            let before = span.bounds();
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
+            if before != span.bounds() {
+                self.dirty |= 1u32 << shard;
+            }
             self.views += 1;
         }
         self.by_watch.insert(picked.watch, slot);
@@ -2896,7 +2948,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::TARGETS_SKIPPED, 1);
-                self.check_targets(list, RENDER_TARGET, depth_state);
+                if crate::resource_plan::verify_events() {
+                    self.check_targets(list, RENDER_TARGET, depth_state);
+                }
             }
             return;
         }
@@ -3681,13 +3735,15 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let snapshot = picks.snapshot();
         drop(kept);
-        let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
+        let (grouped, individual, bytes) = snapshot.stats();
+        // Pure GPU-owned resources need no refresh: retain the immutable
+        // group directly on the list, with its identities in the submission
+        // dependency plan. No per-resource list lock or Arc clone is needed.
+        list.hold_heap_reads(snapshot.clone());
+        HEAP_READ_GROUPS[0].fetch_add(grouped as u64, Ordering::Relaxed);
+        HEAP_READ_GROUPS[1].fetch_add(individual as u64, Ordering::Relaxed);
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -3698,7 +3754,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
+        for (shadow, from, to) in snapshot.individual() {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -3715,7 +3771,7 @@ impl State {
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add((grouped + individual) as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -3726,7 +3782,7 @@ impl State {
             tracing::debug!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
+                copies = grouped + individual,
                 mb = bytes >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
@@ -5096,7 +5152,7 @@ impl State {
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
             #[cfg(feature = "diagnostics")]
-            if let Some(placed) = starts.last() {
+            if crate::resource_plan::verify_events() && let Some(placed) = starts.last() {
                 for &(dword, end, computed) in &table_plan.constant_reads {
                     let k = (dword / 8) as usize;
                     let word = match placed.source {
@@ -5301,7 +5357,9 @@ impl State {
                 let kept = match before {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
-                        self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                        if crate::resource_plan::verify_events() {
+                            self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
+                        }
                         built.entries[i] = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
@@ -6015,33 +6073,41 @@ impl State {
             return;
         }
         let listed = crate::capture::listed(crate::queue::presented() + 1);
-        let logged = listed || TRACED.fetch_add(1, Ordering::Relaxed) < 64;
-        let targets: Vec<String> = self
-            .targets
-            .iter()
-            .filter_map(|&t| crate::resource::host_made(t as This))
-            .map(|t| {
-                // SAFETY: a live resource.
-                let d = unsafe { t.GetDesc() };
-                format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
-            })
-            .collect();
+        let logged = listed || TRACED.load(Ordering::Relaxed) < 64
+            && TRACED.fetch_add(1, Ordering::Relaxed) < 64;
+        // Reserve a place before doing any formatting, resource lookup or
+        // read through the kernel. Once the crash-context ring is full,
+        // ordinary draws do not take its mutex or construct discarded text.
+        let keep = FRAME_TRACE_COUNT.load(Ordering::Relaxed) < FRAME_TRACE_LIMIT
+            && FRAME_TRACE_COUNT.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                |n| (n < FRAME_TRACE_LIMIT).then_some(n + 1)).is_ok();
+        if !logged && !keep {
+            return;
+        }
         let v = self.vertex[0];
-        let line = format!(
-            "{kind} {count} from {first} topology {} pipeline {:#x} targets {targets:?} vb {:#x}+{} stride {} reads {:?}",
-            self.topology,
-            self.pipeline,
-            v.address,
-            v.size,
-            v.stride,
-            self.reads(false)
+        let mut line = format!(
+            "{kind} {count} from {first} topology {} pipeline {:#x} targets {:x?} vb {:#x}+{} stride {}",
+            self.topology, self.pipeline, self.targets, v.address, v.size, v.stride
         );
+        if logged || crate::resource_plan::verify_events() {
+            use std::fmt::Write;
+            let targets: Vec<String> = self.targets.iter()
+                .filter_map(|&t| crate::resource::host_made(t as This))
+                .map(|t| {
+                    // SAFETY: a live resource.
+                    let d = unsafe { t.GetDesc() };
+                    format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
+                }).collect();
+            let _ = write!(line, " target shapes {targets:?} reads {:?}", self.reads(false));
+        }
         if logged {
             tracing::debug!("draw {line}");
         }
-        let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
-        if frame.len() < 256 {
-            frame.push(line);
+        if keep {
+            let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
+            if frame.len() < FRAME_TRACE_LIMIT as usize {
+                frame.push(line);
+            }
         }
     }
 
@@ -6861,12 +6927,13 @@ fn readable(
     #[cfg(feature = "diagnostics")]
     let _timed = drawstat::span(drawstat::READABLE, drawstat::READABLE_T);
     #[cfg(feature = "diagnostics")]
-    crate::texevents::picked(view);
-    #[cfg(feature = "diagnostics")]
-    if let View::Shader(resource, _) = view
-        && crate::descriptor::host::is_texture_view(view)
-    {
-        crate::texevents::drawn_object(*resource as crate::object::This);
+    if crate::resource_plan::verify_events() {
+        crate::texevents::picked(view);
+        if let View::Shader(resource, _) = view
+            && crate::descriptor::host::is_texture_view(view)
+        {
+            crate::texevents::drawn_object(*resource as crate::object::This);
+        }
     }
     // Diagnostics: what the ask found.
     #[cfg(feature = "diagnostics")]
@@ -6885,7 +6952,9 @@ fn readable(
     if let Some(kept) = kept {
         use crate::descriptor::host::texture_check;
         drawstat::add(drawstat::TEXTURE_KEPT, 1);
-        texture_check::compare(view, kept);
+        if crate::resource_plan::verify_events() {
+            texture_check::compare(view, kept);
+        }
     }
     let fresh_placed;
     let placed = match kept {
@@ -6904,18 +6973,20 @@ fn readable(
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_STAGED, 1);
-                let (shadow, address, len) = resolved;
-                let now = crate::descriptor::host::buffer_copy(view);
-                resolved_check::compare(
-                    Asker::TableView.words(),
-                    "the staged view",
-                    address,
-                    len,
-                    _stamp,
-                    Some(_range),
-                    Some((shadow, address, len)),
-                    now.as_ref().map(|(s, a, l)| (&**s, *a, *l)),
-                );
+                if crate::resource_plan::verify_events() {
+                    let (shadow, address, len) = resolved;
+                    let now = crate::descriptor::host::buffer_copy(view);
+                    resolved_check::compare(
+                        Asker::TableView.words(),
+                        "the staged view",
+                        address,
+                        len,
+                        _stamp,
+                        Some(_range),
+                        Some((shadow, address, len)),
+                        now.as_ref().map(|(s, a, l)| (&**s, *a, *l)),
+                    );
+                }
             }
             resolved.0.used_again();
             Some(resolved)
@@ -7127,11 +7198,18 @@ fn describe(view: Option<&View>) -> String {
         ),
         // The first four values, as a colour rectangle's constants are.
         Some(View::Constant(address, size))
+            if *size >= 16 && crate::regions::touches_owned(*address as usize, 16) =>
+        {
+            format!("Constant({address:#x}, {size}) [GPU-owned, no CPU read]")
+        }
+        Some(View::Constant(address, size))
             if *size >= 16 && crate::texture::committed(*address as *const u8, 16) =>
         {
             // Read through the kernel, not in place.
             let mut bytes = [0u8; 16];
-            crate::host::read_into(*address as *const u8, &mut bytes);
+            if !crate::host::read_into(*address as *const u8, &mut bytes) {
+                return format!("Constant({address:#x}, {size}) [unreadable]");
+            }
             let v: [f32; 4] = std::array::from_fn(|i| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap_or_default()));
             format!("Constant({address:#x}, {size}) {v:?}")
         }

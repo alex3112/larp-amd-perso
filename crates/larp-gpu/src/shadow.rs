@@ -1666,6 +1666,13 @@ impl Shadow {
         self.owned
     }
 
+    /// Plain owner holds can be published as a group. An uploaded object
+    /// must still observe open CPU write locks, and the fed heap may have
+    /// its own explicitly requested read audit.
+    pub(crate) fn heap_groupable(&self) -> bool {
+        self.owned && self.uploaded.is_none() && !self.fed
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the
@@ -1701,7 +1708,9 @@ impl Shadow {
             return first;
         }
         #[cfg(feature = "diagnostics")]
-        crate::regions::kept(address as usize, len as usize);
+        if crate::resource_plan::verify_events() {
+            crate::regions::kept(address as usize, len as usize);
+        }
         #[cfg(not(feature = "diagnostics"))]
         let _ = (address, len);
         first
@@ -2043,7 +2052,9 @@ impl Shadow {
                 list.note_readback(self, address as usize, len as usize);
             }
             #[cfg(feature = "diagnostics")]
-            crate::regions::unbacked(address as usize, len as usize);
+            if crate::resource_plan::verify_events() {
+                crate::regions::unbacked(address as usize, len as usize);
+            }
             return;
         }
         list.defer_gpu_write(self, address as usize, len as usize);

@@ -3455,6 +3455,92 @@ enum Step {
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
 }
 
+/// The number of independently published shards of the bindless heap's
+/// read set. Shard by the stable shadow ID, not its reused allocation address.
+pub(crate) const HEAP_READ_SHARDS: usize = 32;
+
+pub(crate) fn heap_read_shard(shadow: &crate::shadow::Shadow) -> usize {
+    shadow.id() as usize % HEAP_READ_SHARDS
+}
+
+pub(crate) type HeapRead = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
+
+/// One immutable shard. The plain GPU-owned copies are sorted by ID for
+/// membership checks; mirrors and buffer objects retain their original
+/// per-use refresh/open-lock behaviour.
+#[derive(Default)]
+pub(crate) struct HeapReadChunk {
+    grouped: Vec<HeapRead>,
+    individual: Vec<HeapRead>,
+    bytes: u64,
+}
+
+impl HeapReadChunk {
+    pub(crate) fn new(reads: impl Iterator<Item = HeapRead>) -> Self {
+        let mut chunk = Self::default();
+        for read in reads {
+            chunk.bytes += read.2 - read.1;
+            if read.0.heap_groupable() {
+                chunk.grouped.push(read);
+            } else {
+                chunk.individual.push(read);
+            }
+        }
+        chunk.grouped.sort_unstable_by_key(|r| r.0.id());
+        chunk
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HeapReadSet {
+    pub(crate) chunks: [std::sync::Arc<HeapReadChunk>; HEAP_READ_SHARDS],
+}
+
+impl HeapReadSet {
+    pub(crate) fn stats(&self) -> (usize, usize, u64) {
+        self.chunks.iter().fold((0, 0, 0), |(g, i, b), c| {
+            (g + c.grouped.len(), i + c.individual.len(), b + c.bytes)
+        })
+    }
+
+    pub(crate) fn individual(&self) -> impl Iterator<Item = &HeapRead> {
+        self.chunks.iter().flat_map(|c| c.individual.iter())
+    }
+
+    fn grouped(&self) -> impl Iterator<Item = &HeapRead> {
+        self.chunks.iter().flat_map(|c| c.grouped.iter())
+    }
+
+    fn contains(&self, shadow: &crate::shadow::Shadow) -> bool {
+        self.chunks[heap_read_shard(shadow)].grouped
+            .binary_search_by_key(&shadow.id(), |r| r.0.id()).is_ok()
+    }
+}
+
+
+#[cfg(test)]
+mod heap_read_set_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn published_heap_set_is_immutable_and_shares_unmodified_shards() {
+        let old = Arc::new(HeapReadSet::default());
+        let mut next = old.clone();
+        let shared = old.chunks[4].clone();
+        Arc::make_mut(&mut next).chunks[3] = Arc::new(HeapReadChunk {
+            bytes: 123,
+            ..HeapReadChunk::default()
+        });
+        assert_eq!(old.stats(), (0, 0, 0));
+        assert_eq!(next.stats(), (0, 0, 123));
+        assert!(Arc::ptr_eq(&next.chunks[4], &shared));
+        assert!(!Arc::ptr_eq(&old.chunks[3], &next.chunks[3]));
+        assert_eq!(old.individual().count(), 0);
+        assert_eq!(next.grouped().count(), 0);
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -3475,6 +3561,8 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Shared, immutable bindless owner groups retained until list reset.
+    heap_reads: Vec<std::sync::Arc<HeapReadSet>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -3554,6 +3642,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            heap_reads,
             held,
             refreshed,
             textures,
@@ -3581,6 +3670,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        heap_reads.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -4112,10 +4202,10 @@ struct TexUse {
 /// the layer tracks it: the textures they name and those the layer takes
 /// to a copy layout, the ranges of host copies they bring up to date
 /// and those their shaders and card copies write, what the layer's copies
-/// on the card read, the copies of memory the GPU owns they name, the
-/// copies their compare in the card's memory reads, the copies their fills
-/// on the card read. What shaders read through views they pick from a heap
-/// by a computed index is not in it.
+/// on the card read, the copies of memory the GPU owns they name (including
+/// the conservative immutable heap owner set), the copies their compare in
+/// the card's memory reads, the copies their fills on the card read. The
+/// heap set is a conservative set, not the exact dynamically selected indices.
 #[derive(Default)]
 struct Touch {
     textures: FastMap<usize, TexUse>,
@@ -4168,6 +4258,9 @@ impl Touch {
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
+                }
+                for reads in &deferred.heap_reads {
+                    t.held.extend(reads.grouped().map(|r| Arc::as_ptr(&r.0) as usize));
                 }
             }
             for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
@@ -10682,6 +10775,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.heap_reads.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -11343,12 +11437,16 @@ impl HostList {
             false
         } else {
             let mut deferred = self.deferred();
-            let first = match deferred.copies_held.entry(copy) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(shadow.clone());
-                    true
+            let first = if deferred.heap_reads.iter().any(|reads| reads.contains(shadow)) {
+                false
+            } else {
+                match deferred.copies_held.entry(copy) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(shadow.clone());
+                        true
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => false,
                 }
-                std::collections::hash_map::Entry::Occupied(_) => false,
             };
             lately.store(copy, Ordering::Relaxed);
             first
@@ -11364,7 +11462,22 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let deferred = self.deferred();
+        deferred.copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+            || deferred.heap_reads.iter().any(|reads| reads.contains(shadow))
+    }
+
+    /// Retain the heap's immutable GPU-owned read group on this list. The
+    /// same group is enumerated by Touch when constructing queue hazards.
+    pub(crate) fn hold_heap_reads(&self, reads: std::sync::Arc<HeapReadSet>) {
+        if reads.stats().0 == 0 { return; }
+        #[cfg(feature = "diagnostics")]
+        if crate::resource_plan::verify_events() {
+            for (shadow, from, to) in reads.grouped() {
+                crate::regions::kept(*from as usize, (to - from).min(shadow.left(*from)) as usize);
+            }
+        }
+        self.deferred().heap_reads.push(reads);
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -12861,6 +12974,7 @@ impl Meter {
         }
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
+        let groups = crate::draw::HEAP_READ_GROUPS.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         let [picked_views, picked_copies] =
@@ -12961,11 +13075,15 @@ impl Meter {
             }
             tracing::debug!(
                 "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
-                 buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
+                 buffer views looked at, {picked_copies:.0} host copies considered; texture slots written so far: {placed} \
                  placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
+            );
+            tracing::debug!(
+                "heap read sets per frame: {:.0} owners retained in immutable groups, {:.0} individual holds/refreshes, {:.1} changed shards rebuilt",
+                groups[0], groups[1], groups[2]
             );
             tracing::debug!(
                 "depth textures with unordered access, so far: {du0} made, bound as depth {du1} times, cleared as depth \

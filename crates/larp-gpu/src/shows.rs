@@ -39,7 +39,7 @@ mod on {
     use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
     use windows::core::Interface;
 
-    use crate::host::FastMap;
+    use crate::host::{FastMap, FastSet};
 
     /// What `crate::host`'s note of an object's end carries for this record.
     pub(crate) const WHAT: &str = "an object a descriptor showed";
@@ -77,8 +77,10 @@ mod on {
         /// By descriptor handle.
         shown: FastMap<usize, Shown>,
         /// By object, from its first write into a descriptor to its end:
-        /// the descriptors that show it now.
-        objects: FastMap<usize, u32>,
+        /// the descriptors that show it now. Keep an empty set for an
+        /// object still alive, so its destruction callback is registered
+        /// exactly once even after all its descriptors were overwritten.
+        objects: FastMap<usize, FastSet<usize>>,
         stale: FastMap<usize, Stale>,
         heaps: Vec<Heap>,
     }
@@ -112,8 +114,8 @@ mod on {
         let Record { shown, objects, stale, heaps } = r;
         shown.retain(|at, s| {
             let out = !range.contains(at);
-            if !out && let Some(n) = objects.get_mut(&s.object) {
-                *n = n.saturating_sub(1);
+            if !out && let Some(slots) = objects.get_mut(&s.object) {
+                slots.remove(at);
             }
             out
         });
@@ -157,19 +159,19 @@ mod on {
             if old.is_some_and(|o| o.object == raw) {
                 return;
             }
-            if let Some(n) = old.and_then(|o| r.objects.get_mut(&o.object)) {
-                *n = n.saturating_sub(1);
+            if let Some(slots) = old.and_then(|o| r.objects.get_mut(&o.object)) {
+                slots.remove(&at);
             }
             if raw == 0 {
                 return;
             }
             match r.objects.get_mut(&raw) {
-                Some(n) => {
-                    *n += 1;
+                Some(slots) => {
+                    slots.insert(at);
                     false
                 }
                 None => {
-                    r.objects.insert(raw, 1);
+                    r.objects.entry(raw).or_default().insert(at);
                     true
                 }
             }
@@ -198,10 +200,10 @@ mod on {
         {
             let mut guard = record();
             let Some(r) = guard.as_mut() else { return };
-            if r.objects.remove(&object).is_none_or(|n| n == 0) {
-                return;
-            }
-            let at: Vec<(usize, Shown)> = r.shown.iter().filter(|(_, s)| s.object == object).map(|(&at, &s)| (at, s)).collect();
+            let Some(slots) = r.objects.remove(&object) else { return };
+            let at: Vec<(usize, Shown)> = slots.into_iter()
+                .filter_map(|at| r.shown.get(&at).filter(|s| s.object == object).map(|&s| (at, s)))
+                .collect();
             if at.is_empty() {
                 return;
             }

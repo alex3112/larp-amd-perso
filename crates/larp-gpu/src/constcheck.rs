@@ -116,7 +116,7 @@ impl Held {
     /// A bind of `pipeline` names `size` bytes of constants at `address` in
     /// the heap view.
     pub(crate) fn note(&mut self, address: u64, size: u32, pipeline: usize) {
-        if size != 0 && self.taken.is_none() && self.seen.insert((address, size)) {
+        if crate::resource_plan::verify_events() && size != 0 && self.taken.is_none() && self.seen.insert((address, size)) {
             self.ranges.push((address, size, pipeline));
         }
     }

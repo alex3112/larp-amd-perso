@@ -3688,8 +3688,8 @@ pub(crate) fn shader_read() -> D3D12_RESOURCE_STATES {
 
 /// Diagnostics builds check: the bytes of every entry are hashed at its
 /// upload and again, round robin, at the first drain of each frame.
-const fn check_on() -> bool {
-    cfg!(feature = "diagnostics")
+fn check_on() -> bool {
+    cfg!(feature = "diagnostics") && crate::resource_plan::verify_events()
 }
 
 /// The check's part of a frame: up to `CHECK_BYTES_A_FRAME` of entries'

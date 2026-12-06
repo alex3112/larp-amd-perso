@@ -74,7 +74,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 
 | Variable | Values | Default | Effect |
 |---|---|---|---|
-| `LARP_VERIFY_RESOURCE_EVENTS` | `0`, `1` | `0` | Re-enable expensive diagnostic descriptor sweeps, repeat checks, object/ring hashes, placed-texture filler tracking and detailed barrier/layout auditing. Performance counters and mandatory invalidation remain enabled. |
+| `LARP_VERIFY_RESOURCE_EVENTS` | `0`, `1` | `0` | Re-enable expensive diagnostic descriptor sweeps, repeat/carry/resolve/target comparisons, region-level retained-buffer/write accounting, constant snapshots, texture event detail and hash verification, object/ring hashes, placed-texture filler tracking and detailed barrier/layout auditing. Performance counters, resource invalidation, dependency planning and stale-object destruction reporting remain enabled. |
 | `LARP_COPY_PLAN` | `0`, `1` | `1` | Consolidate overlapping immutable upload snapshots and merge contiguous copy commands. `0` restores the previous ordered copy-run scheduler (adjacent commands may still merge). |
 | `LARP_NATIVE_BARRIERS` | `0`, `1` | `1` | Resource-scoped shader barriers only for complete standalone groups on exact canonical GPU-only WC allocations. `0` retains global barriers. |
 
@@ -126,3 +126,7 @@ The window monitor is rechecked at most twice a second unless an override is set
 | `LARP_DEFER_DISCARDS` | `0`, `1` | on for detected RDNA 2, off otherwise | Unify eligible pixel shader discard exits to avoid the Windows AMD DXIL compiler's multi-return WQM miscompilation. Set 0 and restart to disable, or 1 to test on other hosts. |
 
 The pass is restricted to pixel shaders and leaves unsafe return blocks untouched, including unknown calls or memory accesses after an active discard. Existing heap-first-lane, live-quad and BVH fence settings are unchanged. The translator and resolved switch participate in shader cache identity; existing shader translations must be rebuilt. This workaround is not intended to fix unrelated compute-shader page faults.
+
+Build 16 retains the bindless heap's pure GPU-owned buffer read set in immutable, 32-shard snapshots. Descriptor writes, releases and mapping events update only affected spans; lists hold their original snapshot through retirement, and queue hazard planning includes all grouped owners. CPU-uploaded objects and mirrored ranges retain their original individual lock/refresh paths. Deep diagnostic re-resolution remains available with `LARP_VERIFY_RESOURCE_EVENTS=1`.
+
+Ordinary diagnostic draw tracing now retains a bounded compact frame context (256 entries), while the first startup draws and explicitly listed capture frames still record full resource descriptions. Diagnostic descriptions never read a GPU-owned constant from stale title RAM. `LARP_VERIFY_RESOURCE_EVENTS=1` restores deep descriptions for the retained entries as well.
