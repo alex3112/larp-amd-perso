@@ -27,13 +27,10 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-/// Personal fork build number, incremented once for each pushed change.
-pub const BUILD_NUMBER: u32 = 2;
-
 #[derive(Parser)]
 #[command(
     name = "larp",
-    version,
+    version = larp_core::build::CLI_VERSION,
     about = "Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
