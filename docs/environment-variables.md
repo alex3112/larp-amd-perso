@@ -103,3 +103,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_OPT_LIST_REUSE` | `0`, `1` | `1` | Batch list/state recycling and skip redundant reset/owned-texture work. |
 
 The existing `LARP_OPT_RELEASE_HELD` also controls speculative queue drain handoff and release-only standalone upload reaping after fence completion. Full upload resource widths share the existing 64 MiB worker budget; destination shadows used by uploads and geometry pieces stay on normal retirement. WriteWatch shared reads, geometry idle hints, clustered copy planning, and bounded scratch reuse are structural changes, not separate feature flags.
+
+## Personal build 9 placed-view canonicalization
+
+All placed SRV, UAV and mip-handle writers use the same canonical constructor before compact or whole-view interning. Only known resource and view padding is cleared. The address, console extension words, live union fields and unknown union payloads are preserved. Normalization is always active; the upstream raw-padding A/B switch is intentionally not exposed. The existing diagnostic-only PLACED_RAW guard remains unchanged.

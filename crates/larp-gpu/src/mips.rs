@@ -905,7 +905,7 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
         }
     });
     if slot != 0 {
-        crate::descriptor::write_mip_view(slot, View::Placed(false, *resource, *desc));
+        crate::descriptor::write_mip_view(slot, View::placed(false, *resource, *desc));
     }
 }
 
