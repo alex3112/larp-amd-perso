@@ -72,6 +72,6 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 
 | Variable | Values | Default | Effect |
 |---|---|---|---|
-| `LARP_VERIFY_RESOURCE_EVENTS` | `0`, `1` | `0` | Re-enable expensive diagnostic descriptor sweeps, repeat checks, object/ring hashes and detailed barrier/layout auditing. Performance counters and mandatory invalidation remain enabled. |
+| `LARP_VERIFY_RESOURCE_EVENTS` | `0`, `1` | `0` | Re-enable expensive diagnostic descriptor sweeps, repeat checks, object/ring hashes, placed-texture filler tracking and detailed barrier/layout auditing. Performance counters and mandatory invalidation remain enabled. |
 | `LARP_COPY_PLAN` | `0`, `1` | `1` | Consolidate overlapping immutable upload snapshots and merge contiguous copy commands. `0` restores the previous ordered copy-run scheduler (adjacent commands may still merge). |
 | `LARP_NATIVE_BARRIERS` | `0`, `1` | `1` | Resource-scoped shader barriers only for complete standalone groups on exact canonical GPU-only WC allocations. `0` retains global barriers. |
