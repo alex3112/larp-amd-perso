@@ -2130,6 +2130,27 @@ pub fn quad_live_on() -> bool {
     }
 }
 
+/// Whether pixel-shader `dx.op.discard` calls in reachable early-return blocks
+/// are deferred into a single unified exit block (`Module::unify_pixel_discards`):
+/// on by default only on detected RDNA 2 hosts (`HOST_RDNA2`);
+/// `LARP_DEFER_DISCARDS=0|1` overrides.
+///
+/// Why: AMD's Windows DXIL compiler (`amdxc64.dll` SC on GFX10.3 / RDNA 2)
+/// miscompiles multi-exit pixel shaders that execute `dx.op.discard; ret void`
+/// in an early branch ahead of WQM texture sampling, emitting
+/// `s_wqm -> s_and exec -> s_andn2 exec` which resurrects killed quads with
+/// uninitialized VGPR heap indices and causes `0x887A0006` GPU page faults.
+/// Unifying eligible discard returns into a shared exit block (similar to DXC's
+/// `UnifyFunctionExitNodes`) avoids the problematic pattern while keeping
+/// `quad_live_on()` active and preserving character bodies and shadows.
+pub fn defer_pixel_discards() -> bool {
+    match std::env::var("LARP_DEFER_DISCARDS").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
 /// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
 /// where a wave operation in a lane branch is not expected.
 pub(super) fn in_lane_pairs() -> bool {

@@ -116,3 +116,11 @@ All placed SRV, UAV and mip-handle writers use the same canonical constructor be
 | `LARP_DISPLAY_SIZE` | `WxH` (e.g. `1920x1080`) | auto | With native presentation enabled, override both the reported display size and the maximum output dimensions. Invalid or zero sizes are ignored. |
 
 The window monitor is rechecked at most twice a second unless an override is set. Swap-chain resizing uses the existing fence, frame-generation and HDR resize path. The title's reported startup mode stays stable until restart; its internal render size, UI textures, frame-rate contract and shader cache settings are independent. The existing aspect-preserving viewport (and opt-in LARP_STRETCH behavior) remains in use.
+
+## Personal build 12 RDNA 2 pixel shader discard exits
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `LARP_DEFER_DISCARDS` | `0`, `1` | on for detected RDNA 2, off otherwise | Unify eligible pixel shader discard exits to avoid the Windows AMD DXIL compiler's multi-return WQM miscompilation. Set 0 and restart to disable, or 1 to test on other hosts. |
+
+The pass is restricted to pixel shaders and leaves unsafe return blocks untouched, including unknown calls or memory accesses after an active discard. Existing heap-first-lane, live-quad and BVH fence settings are unchanged. The translator and resolved switch participate in shader cache identity; existing shader translations must be rebuilt. This workaround is not intended to fix unrelated compute-shader page faults.
