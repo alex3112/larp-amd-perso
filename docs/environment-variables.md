@@ -107,3 +107,12 @@ The existing `LARP_OPT_RELEASE_HELD` also controls speculative queue drain hando
 ## Personal build 9 placed-view canonicalization
 
 All placed SRV, UAV and mip-handle writers use the same canonical constructor before compact or whole-view interning. Only known resource and view padding is cleared. The address, console extension words, live union fields and unknown union payloads are preserved. Normalization is always active; the upstream raw-padding A/B switch is intentionally not exposed. The existing diagnostic-only PLACED_RAW guard remains unchanged.
+
+## Personal build 11 native presentation
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `LARP_NATIVE_PRESENT` | `0`, `1` | `1` | Report the primary monitor's physical size at startup and fit the presented canvas to the window's monitor, preserving aspect ratio. Set to 0 and restart for the old fixed 4K mode and uncapped swap chain. |
+| `LARP_DISPLAY_SIZE` | `WxH` (e.g. `1920x1080`) | auto | With native presentation enabled, override both the reported display size and the maximum output dimensions. Invalid or zero sizes are ignored. |
+
+The window monitor is rechecked at most twice a second unless an override is set. Swap-chain resizing uses the existing fence, frame-generation and HDR resize path. The title's reported startup mode stays stable until restart; its internal render size, UI textures, frame-rate contract and shader cache settings are independent. The existing aspect-preserving viewport (and opt-in LARP_STRETCH behavior) remains in use.

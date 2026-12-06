@@ -219,24 +219,67 @@ struct Mode {
 }
 const _: () = assert!(size_of::<Mode>() == 32);
 
-/// The size of the display the console reports: 3840x2160 (a console
-/// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
-/// shortcut: not yet the host display's own size; make it so once a title
-/// is seen to render for the mode it is given.
-fn display_size() -> (u32, u32) {
+/// Native monitor presentation is the normal path. The legacy switch
+/// restores both the fixed console mode and the uncapped swap chain.
+pub(crate) fn native_present() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_NATIVE_PRESENT").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn parse_display_size(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim().to_ascii_lowercase();
+    let (w, h) = text.split_once('x')?;
+    let (w, h): (u32, u32) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    // D3D12's maximum Texture2D dimension; reject zero and invalid input.
+    ((1..=16384).contains(&w) && (1..=16384).contains(&h)).then_some((w, h))
+}
+
+/// A valid explicit override fixes the reported mode and the output cap,
+/// including on multi-monitor setups. A malformed override is ignored.
+pub(crate) fn display_override() -> Option<(u32, u32)> {
+    static SIZE: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let text = std::env::var("LARP_DISPLAY_SIZE").ok()?;
+        let size = parse_display_size(&text);
+        if size.is_none() {
+            tracing::warn!(value = %text, "display: invalid LARP_DISPLAY_SIZE; using monitor detection");
+        }
+        size
+    })
+}
+
+/// The startup display mode reported to the console title. Keep this
+/// stable while the title runs; the presenter's output cap follows its
+/// window independently when moved between monitors.
+pub(crate) fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
+        let size = if native_present() {
+            display_override().or_else(|| crate::host::monitor_size(None)).unwrap_or((3840, 2160))
+        } else {
+            (3840, 2160)
+        };
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })
 }
 
-/// The console's mode list: one 4K mode at 60 Hz (the title looks
-/// for a 120 Hz one to allow 120 Hz frame intervals).
-/// shortcut: fixed mode, not the host display's; report the host's rates if
-/// a title paces by them.
+#[cfg(test)]
+mod display_size_tests {
+    use super::parse_display_size;
+
+    #[test]
+    fn display_override_accepts_valid_sizes_and_rejects_bad_values() {
+        assert_eq!(parse_display_size(" 1920 X 1080 "), Some((1920, 1080)));
+        assert_eq!(parse_display_size("3440x1440"), Some((3440, 1440)));
+        for bad in ["", "4K", "0x1080", "1920x0", "-1x1080", "16385x1080", "1920x1080x60"] {
+            assert_eq!(parse_display_size(bad), None, "{bad}");
+        }
+    }
+}
+
+/// The console's mode list: one mode at 60 Hz. Keep the existing refresh
+/// contract; display size and the title's frame pacing are separate.
 extern "system" fn modes(
     _: This,
     _format: u32,

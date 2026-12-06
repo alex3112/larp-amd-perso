@@ -12507,6 +12507,29 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// The output cap belongs to this presenter, not to the render textures.
+    display_limit: Option<(u32, u32)>,
+    display_checked: std::time::Instant,
+}
+
+impl Presenter {
+    /// Poll the window's monitor at a low rate, including title-owned windows
+    /// whose message loop is not ours. Never resize from the window thread.
+    fn refresh_display(&mut self) {
+        if !crate::dxgi::native_present() || crate::dxgi::display_override().is_some()
+            || self.display_checked.elapsed() < std::time::Duration::from_millis(500)
+        {
+            return;
+        }
+        self.display_checked = std::time::Instant::now();
+        // Keep the last known good limit during temporary monitor loss.
+        if let Some(size) = monitor_size(Some(self.hwnd)) {
+            if self.display_limit != Some(size) {
+                tracing::info!(width = size.0, height = size.1, "present: window monitor changed");
+                self.display_limit = Some(size);
+            }
+        }
+    }
 }
 
 /// The profiler's plots (`larp_tracy`), at each present: the frame's
@@ -13053,20 +13076,17 @@ impl Host {
                 Some((&**plane, viewed, of.Width as u32, of.Height))
             })
             .collect();
+
         let own = (desc.Width as u32, desc.Height);
-        let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
+        // Keep the title's composite canvas and the actual output distinct.
+        let picture = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
                 tracing::debug!(
                     first = ?own,
                     over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
-                    picture = ?(width, height),
+                    picture = ?picture,
                     frame,
                     "present: the title presents more than one plane; the later ones are blended over the first"
                 );
@@ -13074,7 +13094,7 @@ impl Host {
         }
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(picture.0, picture.1, format) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
@@ -13083,6 +13103,13 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
+        p.refresh_display();
+        let (width, height) = present_size(picture, p.display_limit);
+        // The existing aspect viewport compensates for desktop stretching of
+        // this aspect-preserving canvas onto non-matching window shapes.
+        let whole = own == (width, height)
+            && !crate::planes::exposure_active()
+            && crate::planes::aspect_viewport([width, height]).is_none();
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -13246,10 +13273,24 @@ impl Host {
         height: u32,
         format: DXGI_FORMAT,
     ) -> windows::core::Result<Presenter> {
+        let picture = (width, height);
+        let initial_limit = crate::dxgi::native_present().then(crate::dxgi::display_size);
+        let initial = present_size(picture, initial_limit);
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
-            None => window(width, height)?,
+            None => window(initial.0, initial.1)?,
         };
+        // Resolve the actual monitor before making the first swap chain,
+        // avoiding an unnecessary first allocation and immediate resize.
+        let display_limit = if crate::dxgi::native_present() {
+            Some(crate::dxgi::display_override()
+                .or_else(|| monitor_size(Some(hwnd)))
+                .unwrap_or_else(crate::dxgi::display_size))
+        } else {
+            None
+        };
+        let (width, height) = present_size(picture, display_limit);
+        tracing::info!(?picture, ?display_limit, width, height, "present: output size selected");
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
@@ -13338,8 +13379,81 @@ impl Host {
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                display_limit,
+                display_checked: std::time::Instant::now(),
             })
         }
+    }
+}
+
+/// Fit the existing picture into the output limit without upscaling or
+/// changing its aspect ratio. Integer products avoid overflow in u32 and
+/// rounding down never exceeds the monitor's size.
+fn present_size(picture: (u32, u32), limit: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((mw, mh)) = limit else { return picture };
+    let (w, h) = picture;
+    if w == 0 || h == 0 || mw == 0 || mh == 0 || (w <= mw && h <= mh) {
+        return picture;
+    }
+    if u64::from(mw) * u64::from(h) <= u64::from(mh) * u64::from(w) {
+        (mw, (u64::from(h) * u64::from(mw) / u64::from(w)).max(1) as u32)
+    } else {
+        ((u64::from(w) * u64::from(mh) / u64::from(h)).max(1) as u32, mh)
+    }
+}
+
+/// Physical pixel dimensions of the window's monitor, or the primary
+/// monitor before there is a window. Temporarily request per-monitor DPI
+/// awareness, as shown_dpi does, so scaled desktop coordinates do not
+/// become a false resolution cap. Restore the calling thread's context.
+pub(crate) fn monitor_size(hwnd: Option<HWND>) -> Option<(u32, u32)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+        MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    // SAFETY: monitor and DPI queries; restore the previous context on every
+    // path. The monitor information is local and has its correct size.
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(-4);
+        let monitor = match hwnd {
+            Some(hwnd) => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            None => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+        };
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let ok = GetMonitorInfoW(monitor, &mut info).as_bool();
+        if was != 0 { SetThreadDpiAwarenessContext(was); }
+        let r = info.rcMonitor;
+        (ok && r.right > r.left && r.bottom > r.top)
+            .then(|| ((r.right - r.left) as u32, (r.bottom - r.top) as u32))
+    }
+}
+
+#[cfg(test)]
+mod present_size_tests {
+    use super::present_size;
+
+    #[test]
+    fn fits_without_upscaling_or_distortion() {
+        for (picture, monitor, expected) in [
+            ((3840, 2160), (1920, 1080), (1920, 1080)),
+            ((3840, 2160), (2560, 1440), (2560, 1440)),
+            ((3840, 2160), (3840, 2160), (3840, 2160)),
+            ((1920, 1080), (2560, 1440), (1920, 1080)),
+            ((1280, 720), (1920, 1080), (1280, 720)),
+            ((3840, 2160), (3440, 1440), (2560, 1440)),
+            ((3840, 2160), (1920, 1200), (1920, 1080)),
+            ((3440, 1440), (2560, 1440), (2560, 1071)),
+            ((3840, 2160), (1080, 1920), (1080, 607)),
+        ] {
+            assert_eq!(present_size(picture, Some(monitor)), expected);
+        }
+        assert_eq!(present_size((3840, 2160), None), (3840, 2160));
+        assert_eq!(present_size((3840, 2160), Some((0, 1080))), (3840, 2160));
     }
 }
 
