@@ -110,52 +110,85 @@ pub(crate) struct CopyPart {
 /// one copy list suffices without weakening any inter-submission fence.
 /// Return None for invalid input or excessive fragmentation; caller
 /// retains the original ordered-run implementation in that case.
-pub(crate) fn copy_plan(copies: &[(usize, u64, u64)]) -> Option<Vec<CopyPart>> {
+pub(crate) fn copy_plan_by(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Option<Vec<CopyPart>> {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("LARP_COPY_PLAN").is_none_or(|v| v != "0")) { return None; }
-    plan(copies)
+    plan_by(n, get)
 }
 
+#[cfg(test)]
 fn plan(copies: &[(usize, u64, u64)]) -> Option<Vec<CopyPart>> {
-    let mut covered: HashMap<usize, BTreeMap<u64, u64>> = HashMap::new();
-    let mut parts = Vec::with_capacity(copies.len());
-    let limit = copies.len().saturating_mul(2).max(16);
-    for (index, &(resource, start, len)) in copies.iter().enumerate().rev() {
-        if len == 0 { continue; }
-        let end = start.checked_add(len)?;
-        let ranges = covered.entry(resource).or_default();
-        let mut at = start;
-        if let Some((_, &past)) = ranges.range(..=start).next_back() {
-            at = at.max(past);
-        }
-        for (&a, &b) in ranges.range(start..end) {
-            if at >= end { break; }
-            if a > at {
-                parts.push(CopyPart { index, skip: at - start, len: a - at });
-            }
-            at = at.max(b);
-        }
-        if at < end {
-            parts.push(CopyPart { index, skip: at - start, len: end - at });
-        }
-        if parts.len() > limit { return None; }
-        // Merge this interval into the disjoint set of covered bytes.
-        let mut a = start;
-        let mut b = end;
-        if let Some((&previous, &past)) = ranges.range(..=a).next_back() {
-            if past >= a { a = previous; b = b.max(past); }
-        }
-        // Existing ranges are disjoint and non-touching, so only entries
-        // starting at or before this end can become part of this union.
-        let joined: Vec<_> = ranges.range(a..=b).map(|(&x, &y)| (x, y)).collect();
-        for (x, y) in joined {
-            ranges.remove(&x);
-            b = b.max(y);
-        }
-        ranges.insert(a, b);
+    plan_by(copies.len(), |i| copies[i])
+}
+
+fn plan_by(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Option<Vec<CopyPart>> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<(Vec<(usize, u64, u64, usize)>, Vec<u64>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
-    parts.sort_unstable_by_key(|p| (copies[p.index].0, copies[p.index].1 + p.skip));
-    Some(parts)
+    SCRATCH.with(|cell| {
+        let (items, joined) = &mut *cell.borrow_mut();
+        items.clear();
+        joined.clear();
+        let result = (|| {
+            for i in 0..n {
+                let (resource, start, len) = get(i);
+                if len != 0 { items.push((resource, start, start.checked_add(len)?, i)); }
+            }
+            items.sort_unstable_by_key(|&(resource, start, _, _)| (resource, start));
+            let mut parts = Vec::with_capacity(items.len());
+            let limit = n.saturating_mul(2).max(16);
+            let mut first = 0;
+            let mut covered = BTreeMap::<u64, u64>::new();
+            while first < items.len() {
+                let (resource, start, mut end, index) = items[first];
+                let mut last = first + 1;
+                while last < items.len() && items[last].0 == resource && items[last].1 < end {
+                    end = end.max(items[last].2);
+                    last += 1;
+                }
+                if last == first + 1 {
+                    parts.push(CopyPart { index, skip: 0, len: end - start });
+                } else {
+                    covered.clear();
+                    let cluster = &mut items[first..last];
+                    cluster.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+                    for &(_, start, end, index) in cluster.iter() {
+                        let mut at = start;
+                        if let Some((_, &past)) = covered.range(..=start).next_back() { at = at.max(past); }
+                        for (&a, &b) in covered.range(start..end) {
+                            if at >= end { break; }
+                            if a > at { parts.push(CopyPart { index, skip: at - start, len: a - at }); }
+                            at = at.max(b);
+                        }
+                        if at < end { parts.push(CopyPart { index, skip: at - start, len: end - at }); }
+                        if parts.len() > limit { return None; }
+                        let (mut a, mut b) = (start, end);
+                        if let Some((&previous, &past)) = covered.range(..=a).next_back() {
+                            if past >= a { a = previous; b = b.max(past); }
+                        }
+                        joined.clear();
+                        joined.extend(covered.range(a..=b).map(|(&x, _)| x));
+                        for &x in joined.iter() {
+                            if let Some(y) = covered.remove(&x) { b = b.max(y); }
+                        }
+                        covered.insert(a, b);
+                    }
+                }
+                if parts.len() > limit { return None; }
+                first = last;
+            }
+            parts.sort_unstable_by_key(|p| {
+                let (resource, start, _) = get(p.index);
+                (resource, start + p.skip)
+            });
+            Some(parts)
+        })();
+        use crate::host::Reuse;
+        items.reuse();
+        joined.reuse();
+        result
+    })
 }
 
 static COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];

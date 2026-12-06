@@ -92,3 +92,14 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_ADAPTIVE_VRAM_PLACEMENT` | `0`, `1` | `1` | At DXGI budgets >= 10 GiB, increase copy-placement allowance only when free physical RAM falls below 4 GiB; below 2 GiB use at most target minus streaming reserve. Normal or unknown RAM keeps the original 80% allowance. `0` always uses the original cap. |
 | `LARP_DESCRIPTOR_SWEEP_SLICES` | `0`, `1` | `1` | Sweep one quarter of staged pages and shared shards per eligible frame, preserving entry/index lock order and live-list serial retirement. `0` restores the full scan every four frames. |
 | `LARP_VRAM_SHADOW_EVICTION` | `0`, `1` | `1` | Under VRAM pressure, shorten idle VRAM-backed shadow expiry to 2 seconds, keeping the existing four-frame minimum, ownership/refcount checks and fence-safe reaper. `0` keeps RAM-only policy. |
+
+## Personal build 8 CPU recording and submission
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `LARP_FAST_HEAP_TABLES` | `0`, `1` | `1` | Early cache of list identity and bound descriptor heaps for stride/shift tables. |
+| `LARP_OPT_COPY_BATCH` | `0`, `1` | `1` | Batch disjoint object and fed-heap uploads, coalesce copies and use enhanced COPY_DEST barriers for ordered fallback runs. Geometry uploads retain their earlier position before texture events. The build 4 byte-exact copy planner is independently controlled by LARP_COPY_PLAN. |
+| `LARP_OPT_VIEW_MIRROR` | `0`, `1` | `1` | Avoid redundant null descriptors, stride writes and non-buffer membership locks; per-slot striping remains active. |
+| `LARP_OPT_LIST_REUSE` | `0`, `1` | `1` | Batch list/state recycling and skip redundant reset/owned-texture work. |
+
+The existing `LARP_OPT_RELEASE_HELD` also controls speculative queue drain handoff and release-only standalone upload reaping after fence completion. Full upload resource widths share the existing 64 MiB worker budget; destination shadows used by uploads and geometry pieces stay on normal retirement. WriteWatch shared reads, geometry idle hints, clustered copy planning, and bounded scratch reuse are structural changes, not separate feature flags.
