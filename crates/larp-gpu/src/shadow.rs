@@ -3911,6 +3911,15 @@ fn say_null_ask(address: u64, len: u64, at: &'static std::panic::Location<'stati
 /// The innermost title buffer holding `[address, end)`: as [`lookup`]
 /// finds it, among the 64 that start at or below `address`.
 fn holding(map: &Buffers, address: u64, end: u64) -> Option<(u64, usize)> {
+    // A view/alias over a native buffer names the original owner, not a
+    // second owned buffer or a mirror of the uncommitted title range.
+    if let Some((start, limit)) = crate::wcdemand::native_owner(address as usize) {
+        if end > limit as u64 {
+            return None;
+        }
+        return map.range((start as u64, 0)..=(start as u64, usize::MAX))
+            .find(|(_, e)| e.taken && e.end == limit as u64).map(|(k, _)| *k);
+    }
     map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).map(|(k, _)| *k)
 }
 
@@ -3936,6 +3945,9 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
 /// the furthest end of the buffers passed over if that is higher, up to the
 /// start of the next buffer above `address`.
 fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+    if let Some((start, limit)) = crate::wcdemand::native_owner(address as usize) {
+        return holding(map, address, end).map(|key| (key, start as u64, limit as u64));
+    }
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
@@ -4237,6 +4249,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let (key, seen, plan) = {
             let map = buffers();
             let Some((key, from, until)) = holding_span(&map, address, end) else {
+                if crate::wcdemand::native_page(address as usize) {
+                    tracing::error!(address = format_args!("{address:#x}"), len,
+                        "native WC: no canonical owner covers the GPU view");
+                    return None;
+                }
                 return missed(map, address, end, len);
             };
             let entry = &map[&key];

@@ -3250,6 +3250,10 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
         return S_OK;
     }
     if !out.is_null() {
+        if crate::wcdemand::deny_cpu_access(resource(this).data() as usize) {
+            unsafe { out.write(std::ptr::null_mut()) };
+            return E_INVALIDARG;
+        }
         // A buffer at a piece's address (`crate::pieces`): its system copy.
         let data = resource(this).data();
         let data = if resource(this).desc.dimension == BUFFER && crate::pieces::holds(data as u64, 1) {

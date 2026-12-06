@@ -452,9 +452,11 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                     Some(([now, most, outside, refused], [commits, commit_ms, decommits, decommit_ms])) => format!(
                         ", committed for it {} (at most {}), {outside} pages committed for an access outside an \
                          allocation, {refused} commits refused, {commits:.1} commits ({commit_ms:.3} ms) and \
-                         {decommits:.1} decommits ({decommit_ms:.3} ms) a frame",
+                         {decommits:.1} decommits ({decommit_ms:.3} ms) a frame; native WC without RAM {}, unexpected CPU accesses {}",
                         mb(now),
-                        mb(most)
+                        mb(most),
+                        mb(crate::wcdemand::native_figures().0),
+                        crate::wcdemand::native_figures().1
                     ),
                     None => ", committed whole".to_owned(),
                 }

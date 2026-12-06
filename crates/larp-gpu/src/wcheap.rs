@@ -115,6 +115,8 @@ thread_local! {
     /// Calls open on this thread of the functions that make the rings whose
     /// members are taken.
     static TAKEN_RING_DEPTH: Cell<u32> = const { Cell::new(0) };
+    // Only the shallow-water creator has a closed no-CPU-access contract.
+    static NATIVE_RING_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// Calls open on this thread of the functions that make the rings whose
     /// members are buffer objects.
     static OBJECT_RING_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -140,6 +142,23 @@ pub(crate) fn creation_under_way() -> Option<(u16, u16, bool)> {
 /// taken as the GPU's.
 pub fn taken_rings_making(entering: bool) {
     TAKEN_RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
+}
+
+/// Only the verified shallow-water ring maker (RVA 0x5D158A0).
+pub fn native_rings_making(entering: bool) {
+    NATIVE_RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
+}
+
+/// Admission before allocation, not from UAV/DEFAULT alone. Other taken
+/// rings still have CPU write windows and must keep their CPU storage.
+pub fn native_candidate(size: usize) -> bool {
+    NATIVE_RING_DEPTH.with(Cell::get) > 0
+        && crate::wcdemand::native_size(size)
+        && CREATING.with(Cell::get).is_some_and(|c| {
+            c.ring && c.taken_ring && !c.object_ring && c.allocates && !c.initial_data
+                && c.bind == 0x88 && c.mem_flags & 3 <= 1
+                && (c.mem_flags >> 3) & 2 == 0 && c.mem_flags & 0x1F80 != 0x980
+        })
 }
 
 /// A function that makes rings whose members are buffer objects of
@@ -845,6 +864,16 @@ pub fn created(resource: Resource, initial_data: bool) {
     // A buffer object of `crate::bufobj`: no final range is made for it.
     let uploaded = object_created(&resource);
     let mine = stale_takes(&resource);
+    if crate::wcdemand::native_page(resource.memory) {
+        // The real registration must confirm the preliminary decision.
+        // Eagerly obtain the canonical D3D12 buffer before exposing the
+        // address; no initial data was declared and no upload is needed.
+        let admitted = mine == Some(resource.memory) && resource.owned_here()
+            && !initial_data && crate::regions::in_taken(resource.memory, resource.len)
+            && crate::shadow::find(resource.memory as u64, resource.len as u64)
+                .is_some_and(|s| s.owned());
+        crate::wcdemand::confirm(resource.memory, admitted);
+    }
     if resource.memory == 0 || resource.len == 0 || !resource.owned_here() {
         return;
     }
@@ -1481,6 +1510,11 @@ pub(crate) mod check {
     /// The taken ring member at `memory` holds the bytes of its last event:
     /// hashed now.
     pub(super) fn now(memory: usize) {
+        // Native allocations have no CPU bytes to hash. The allocator's
+        // fault guard detects an unexpected access instead.
+        if crate::wcdemand::native_page(memory) {
+            return;
+        }
         let Some((len, events)) =
             registry().get(&memory).filter(|b| b.taken && b.ring).map(|b| (b.len, b.write_locks + b.lock_uploads))
         else {
@@ -1561,5 +1595,38 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod native_placement_tests {
+    use super::*;
+
+    #[test]
+    fn admission_requires_exact_creator_and_access_contract() {
+        creating(0x88, 0, true, false);
+        assert!(!native_candidate(4096));
+        ring_filling(true);
+        taken_rings_making(true);
+        creating(0x88, 0, true, false);
+        assert!(!native_candidate(4096));
+        native_rings_making(true);
+        creating(0x88, 0, true, false);
+        assert!(native_candidate(4096));
+        assert!(!native_candidate(4097));
+        creating(0x88, 0x10, true, false);
+        assert!(!native_candidate(4096));
+        creating(0x88, 0, true, true);
+        assert!(!native_candidate(4096));
+        creating(0x88, 0, false, false);
+        assert!(!native_candidate(4096));
+        creating(0x08, 0, true, false);
+        assert!(!native_candidate(4096));
+        creating(0x88, 2, true, false);
+        assert!(!native_candidate(4096));
+        create_ended(false);
+        native_rings_making(false);
+        taken_rings_making(false);
+        ring_filling(false);
     }
 }

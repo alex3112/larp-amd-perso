@@ -172,7 +172,12 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
             let mem_flags = get::<u8>(buf + 0x10);
             // SAFETY: the title's allocator, four integer arguments.
             let alloc: extern "system" fn(u64, u64, u64, u64) -> u64 = std::mem::transmute(a.f(c.alloc_gpu_memory));
-            let memory = alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), 16);
+            let allocate = |align| alloc(u64::from(mem_flags >> 3 & 3), u64::from(mem_flags & 3), u64::from(size), align);
+            let memory = if larp_hle::wcheap::native_candidate(size as usize) {
+                larp_hle::wcdemand::native_allocation(size as usize, allocate)
+            } else {
+                allocate(16)
+            };
             if memory == 0 {
                 return false;
             }
@@ -408,6 +413,9 @@ unsafe fn lock_resource(lock: usize) -> bool {
     // SAFETY: by the contract, throughout; the functions are the title's.
     unsafe {
         let r = get::<usize>(lock + 0x30);
+        if larp_hle::wcdemand::deny_cpu_access(get::<usize>(r + 0x18)) {
+            return false;
+        }
         let mem_flags = get::<u16>(r + 0x10);
         let kind = mem_flags & 0x1F80;
         let bytes = get::<u32>(r + 8).wrapping_mul(u32::from(get::<u16>(r + 0xC) & 0xFFF));

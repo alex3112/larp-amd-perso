@@ -27,6 +27,9 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+/// Personal fork build number, incremented once for each pushed change.
+pub const BUILD_NUMBER: u32 = 1;
+
 #[derive(Parser)]
 #[command(
     name = "larp",

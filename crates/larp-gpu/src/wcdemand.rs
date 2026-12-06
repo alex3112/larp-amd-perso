@@ -29,7 +29,8 @@
 //! line ([`figures`]).
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::cell::Cell;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, VirtualAlloc, VirtualFree};
@@ -43,8 +44,133 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// Live allocations by address: their lengths.
-static LIVE: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Live allocator ranges. A native range has an address but no CPU backing.
+#[derive(Clone, Copy)]
+struct Allocation {
+    len: usize,
+    native: bool,
+}
+static LIVE: Mutex<BTreeMap<usize, Allocation>> = Mutex::new(BTreeMap::new());
+
+/// One bit per host page. The exception handler must never take LIVE's lock.
+static NATIVE_PAGES: OnceLock<Box<[AtomicU64]>> = OnceLock::new();
+static NATIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static NATIVE_FAULTS: AtomicU64 = AtomicU64::new(0);
+static NATIVE_ENABLED: OnceLock<bool> = OnceLock::new();
+thread_local! {
+    // Exact allocation requested by the semantic RAGE creation hook, and
+    // the address its allocator callback actually handed out.
+    static NATIVE_REQUEST: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Only whole, unshared host pages can be left without CPU memory.
+pub fn native_size(len: usize) -> bool {
+    len != 0 && len.is_multiple_of(PAGE)
+}
+
+fn native_enabled() -> bool {
+    NATIVE_PAGES.get().is_some()
+        && *NATIVE_ENABLED.get_or_init(|| std::env::var("LARP_NATIVE_WC").map_or(true, |v| v != "0"))
+}
+
+/// Scope the allocation to the exact RAGE creator. Other allocations on
+/// the thread, and all other allocator objects, retain their old policy.
+pub fn native_allocation(len: usize, alloc: impl FnOnce(u64) -> u64) -> u64 {
+    if !native_enabled() || !native_size(len) {
+        return alloc(16);
+    }
+    let previous = NATIVE_REQUEST.with(|r| r.replace(Some((len, 0))));
+    let address = alloc(PAGE as u64);
+    let request = NATIVE_REQUEST.with(|r| r.replace(previous));
+    if let Some((_, marked)) = request
+        && marked != 0 && marked != address as usize
+    {
+        confirm(marked, false);
+    }
+    address
+}
+
+fn native_word(at: usize) -> Option<(&'static AtomicU64, u64)> {
+    if !in_range(at) {
+        return None;
+    }
+    let page = (at - RANGE[0].load(Relaxed)) / PAGE;
+    let word = NATIVE_PAGES.get()?.get(page / 64)?;
+    Some((word, 1u64 << (page % 64)))
+}
+
+pub fn native_page(at: usize) -> bool {
+    native_word(at).is_some_and(|(word, bit)| word.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+}
+
+fn mark_native(at: usize, len: usize, set: bool) {
+    for page in (at..at + len).step_by(PAGE) {
+        let (word, bit) = native_word(page).expect("native allocation outside its reservation");
+        if set {
+            word.fetch_or(bit, std::sync::atomic::Ordering::Release);
+        } else {
+            word.fetch_and(!bit, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// The allocator's canonical range for a native address. No lock is taken
+/// on the overwhelmingly common non-native path.
+pub(crate) fn native_owner(at: usize) -> Option<(usize, usize)> {
+    if !native_page(at) {
+        return None;
+    }
+    let live = live();
+    let (&start, a) = live.range(..=at).next_back()?;
+    (a.native && at < start + a.len).then_some((start, start + a.len))
+}
+
+/// Finish admission before returning the resource to RAGE. If its normal
+/// registration/host allocation was refused, restore the original RAM
+/// path before the title can see the address.
+pub(crate) fn confirm(at: usize, admitted: bool) {
+    if !native_page(at) {
+        return;
+    }
+    let mut live = live();
+    let Some(a) = live.get_mut(&at).filter(|a| a.native) else { return };
+    if admitted {
+        tracing::info!(address = format_args!("{at:#x}"), bytes = a.len,
+            live_bytes = NATIVE_BYTES.load(Relaxed), "native WC: GPU-only buffer admitted without RAM backing");
+        return;
+    }
+    let started = std::time::Instant::now();
+    let done = unsafe { VirtualAlloc(at as *const _, a.len, MEM_COMMIT, PROTECT.load(Relaxed) as u32) };
+    COUNTS[COMMIT_NS].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+    COUNTS[COMMITS].fetch_add(1, Relaxed);
+    if done.is_null() {
+        tracing::error!(address = format_args!("{at:#x}"), bytes = a.len,
+            "native WC: failed to restore RAM before returning a refused allocation");
+        std::process::abort();
+    }
+    mark_native(at, a.len, false);
+    a.native = false;
+    NATIVE_BYTES.fetch_sub(a.len as u64, Relaxed);
+    let now = COUNTS[0].fetch_add(a.len as u64, Relaxed) + a.len as u64;
+    COUNTS[1].fetch_max(now, Relaxed);
+    tracing::warn!(address = format_args!("{at:#x}"), bytes = a.len, "native WC: admission refused, RAM restored");
+}
+
+/// Physical backing omitted now, and CPU access contract violations since start.
+pub(crate) fn native_figures() -> (u64, u64) {
+    (NATIVE_BYTES.load(Relaxed), NATIVE_FAULTS.load(Relaxed))
+}
+
+/// A native GPU-only allocation cannot be exposed as a CPU pointer. Its
+/// old bytes would not represent the GPU's latest contents.
+pub fn deny_cpu_access(at: usize) -> bool {
+    if !native_page(at) {
+        return false;
+    }
+    NATIVE_FAULTS.fetch_add(1, Relaxed);
+    tracing::error!(address = format_args!("{at:#x}"), "native WC: unexpected CPU access to a GPU-only buffer");
+    true
+}
 /// Bytes committed now and at most, pages committed by the handler, and
 /// commits the host refused; then, since [`figures`] last took them, the
 /// commits of [`allocated`], nanoseconds in them, the decommits of
@@ -77,6 +203,8 @@ pub fn reserved(base: usize, len: usize, protect: u32) {
     PROTECT.store(protect as usize, Relaxed);
     RANGE[1].store(base + len, Relaxed);
     RANGE[0].store(base, Relaxed);
+    let words = len.div_ceil(PAGE).div_ceil(64);
+    let _ = NATIVE_PAGES.set((0..words).map(|_| AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice());
     install();
 }
 
@@ -85,7 +213,7 @@ fn in_range(at: usize) -> bool {
     base != 0 && base <= at && at < RANGE[1].load(Relaxed)
 }
 
-fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, Allocation>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -98,7 +226,27 @@ pub fn allocated(allocator: usize, at: usize, len: usize) {
     let len = len.max(1);
     let (from, to) = (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE));
     let mut live = live();
-    live.insert(at, len);
+    // Exact allocator and size, full pages, and no existing allocation
+    // overlapping them. A stale access may have committed free pages;
+    // decommit them before returning the native address.
+    let requested = NATIVE_REQUEST.with(|r| r.get() == Some((len, 0)));
+    let unshared = live.range(..=at).next_back().is_none_or(|(&a, n)| a + n.len <= at)
+        && live.range(at..).next().is_none_or(|(&a, _)| at + len <= a);
+    let mut native = requested && at == from && at + len == to && native_size(len)
+        && to <= RANGE[1].load(Relaxed) && unshared;
+    if native {
+        mark_native(at, len, true);
+        native = unsafe { VirtualFree(at as *mut _, len, MEM_DECOMMIT) } != 0;
+        if !native {
+            mark_native(at, len, false);
+        }
+    }
+    live.insert(at, Allocation { len, native });
+    if native {
+        NATIVE_REQUEST.with(|r| r.set(Some((len, at))));
+        NATIVE_BYTES.fetch_add(len as u64, Relaxed);
+        return;
+    }
     let started = std::time::Instant::now();
     // SAFETY: pages of the heap's reservation; committing a committed page
     // leaves it as it is.
@@ -122,10 +270,16 @@ pub fn freeing(allocator: usize, at: usize) {
         return;
     }
     let mut live = live();
-    let Some(len) = live.remove(&at) else {
+    let Some(allocation) = live.remove(&at) else {
         return;
     };
-    let below = live.range(..at).next_back().map_or(0, |(&a, &n)| a + n);
+    let len = allocation.len;
+    if allocation.native {
+        mark_native(at, len, false);
+        NATIVE_BYTES.fetch_sub(len as u64, Relaxed);
+        return;
+    }
+    let below = live.range(..at).next_back().map_or(0, |(&a, n)| a + n.len);
     let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let from = (at & !(PAGE - 1)).max(below.next_multiple_of(PAGE));
     let to = (at + len).next_multiple_of(PAGE).min(above & !(PAGE - 1));
@@ -180,6 +334,12 @@ fn install() {
         if what > 1 || !in_range(at) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // A live GPU-only page must not be silently materialized as
+        // zero-filled RAM: that would expose stale data to the title.
+        if native_page(at) {
+            NATIVE_FAULTS.fetch_add(1, Relaxed);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         let page = at & !(PAGE - 1);
         // SAFETY: a page of the heap's reservation. No lock is taken: a
         // free giving the same page back at this moment leaves it to fault
@@ -203,4 +363,18 @@ fn install() {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(outside));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_requires_whole_host_pages() {
+        assert!(!native_size(0));
+        assert!(!native_size(PAGE - 1));
+        assert!(native_size(PAGE));
+        assert!(native_size(3 * PAGE));
+        assert!(!native_size(PAGE + 16));
+    }
 }

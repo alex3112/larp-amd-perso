@@ -1232,7 +1232,13 @@ extern "system" fn taken_rings_made<const N: usize>(a: u64, b: u64, c: u64, d: u
     let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TAKEN_RINGS[N].load(Ordering::Acquire)) };
     larp_hle::wcheap::taken_rings_making(true);
+    if N == 0 {
+        larp_hle::wcheap::native_rings_making(true);
+    }
     let result = original(a, b, c, d);
+    if N == 0 {
+        larp_hle::wcheap::native_rings_making(false);
+    }
     larp_hle::wcheap::taken_rings_making(false);
     result
 }
