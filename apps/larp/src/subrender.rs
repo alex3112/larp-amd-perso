@@ -1,5 +1,7 @@
-//! More recording threads than the title's build has: eight, or what
-//! `LARP_SUBRENDER_WORKERS` asks (6 to 8; 5 leaves the title as it is).
+//! Select the native five recording threads (native async compute) or
+//! extended recording threads. On hosts with at most 12 logical CPUs the
+//! default preserves the title's async compute and original context layout.
+//! LARP_SUBRENDER_WORKERS=5..8 explicitly selects the recording topology.
 //!
 //! The title records its parallel render phases on five threads, a count
 //! compiled into it: its per-thread data are static arrays of five (by the
@@ -619,11 +621,23 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// Native async compute has only enough texture tracking slots for the
+/// original five workers. On smaller hosts reserve CPU capacity for the
+/// rest of the engine rather than forcing three additional recorders.
+fn default_workers(most: usize, logical: usize, policy: &str) -> Option<usize> {
+    let native = match policy {
+        "native" => true,
+        "extended" => false,
+        _ => logical <= 12,
+    };
+    (!native && most > BUILT).then_some(most)
+}
+
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+        let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(12);
+        let policy = std::env::var("LARP_SUBRENDER_POLICY").unwrap_or_else(|_| "auto".into());
+        return default_workers(most, logical, &policy.trim().to_ascii_lowercase());
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -646,7 +660,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        tracing::info!("recording threads: native {BUILT}; original async compute switch and texture context layout retained");
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -794,4 +811,17 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn native_context_limit_is_respected() {
+        assert_eq!(default_workers(8, 12, "auto"), None);
+        assert_eq!(default_workers(8, 16, "auto"), Some(8));
+        assert_eq!(default_workers(8, 16, "native"), None);
+        assert_eq!(default_workers(8, 12, "extended"), Some(8));
+        assert_eq!(default_workers(5, 24, "extended"), None);
+    }
 }

@@ -195,6 +195,26 @@ pub(crate) struct Queued {
     pieces: u32,
 }
 
+/// Captured bytes in announcement order. Small writes are immutable CPU
+/// snapshots; larger writes use the original upload arena.
+enum Pending {
+    Cpu { at: u64, offset: usize, len: u64 },
+    Staged(Queued),
+}
+
+impl Pending {
+    fn span(&self) -> (u64, u64) {
+        match self {
+            Self::Cpu { at, len, .. } => (*at, *len),
+            Self::Staged(q) => (q.at, q.len),
+        }
+    }
+}
+
+/// Bounded ordinary-memory journal. Over budget, use direct staging.
+const SNAPSHOT_MOST: usize = 4 << 20;
+const SMALL_SNAPSHOT: usize = 16 << 10;
+
 /// The card buffer and what it is of.
 struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
@@ -215,7 +235,8 @@ struct Heap {
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
-    queued: Vec<Queued>,
+    queued: Vec<Pending>,
+    cpu: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -236,6 +257,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    cpu: Vec::new(),
     staging: Staging::new_packed("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -324,7 +346,7 @@ impl Feed {
     /// immutable source bytes are contiguous. Never span a gap, overlap,
     /// another arena, or a submission boundary.
     fn push_queued(&mut self, q: Queued) {
-        if let Some(last) = self.queued.last_mut()
+        if let Some(Pending::Staged(last)) = self.queued.last_mut()
             && last.arena.is_some() && last.arena == q.arena
             && last.buffer == q.buffer
             && last.at.checked_add(last.len) == Some(q.at)
@@ -336,8 +358,36 @@ impl Feed {
             last.pieces = pieces;
             crate::resource_plan::heap_copy_joined();
         } else {
-            self.queued.push(q);
+            self.queued.push(Pending::Staged(q));
         }
+    }
+
+    /// Capture without a resource reference or write-combined store for
+    /// every event. The feed lock still orders all producers.
+    fn snapshot(&mut self, start: usize, from: usize, to: usize) -> bool {
+        let len = to - from;
+        let enabled = self.heap.is_some() && crate::perf_flags::heap_snapshot_pack()
+            && len <= SMALL_SNAPSHOT
+            && self.cpu.len().checked_add(len).is_some_and(|n| n <= SNAPSHOT_MOST);
+        #[cfg(feature = "diagnostics")]
+        let enabled = enabled && self.model.is_none();
+        if !enabled || self.cpu.try_reserve(len).is_err() { return false; }
+        let offset = self.cpu.len();
+        self.cpu.resize(offset + len, 0);
+        take(from, self.cpu[offset..].as_mut_ptr(), len);
+        let at = (from - start) as u64;
+        if let Some(Pending::Cpu { at: old, offset: old_offset, len: old_len }) = self.queued.last_mut()
+            && old.checked_add(*old_len) == Some(at)
+            && old_offset.checked_add(*old_len as usize) == Some(offset)
+        {
+            *old_len += len as u64;
+            crate::resource_plan::heap_copy_joined();
+        } else {
+            self.queued.push(Pending::Cpu { at, offset, len: len as u64 });
+        }
+        crate::resource_plan::heap_snapshot(len as u64);
+        QUEUED.store(true, Ordering::Release);
+        true
     }
 
     /// Title bytes `[from, to)` of the heap into upload memory, and their
@@ -347,6 +397,7 @@ impl Feed {
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if self.snapshot(start, from, to) { return Ok(()); }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -476,7 +527,8 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
 fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = from;
-    for &(a, b) in skip.iter().filter(|&&(a, b)| a < to && b > from) {
+    let first = skip.partition_point(|&(_, b)| b <= from);
+    for &(a, b) in skip[first..].iter().take_while(|&&(a, _)| a < to) {
         if a > at {
             out.push((at, a));
         }
@@ -532,9 +584,13 @@ pub fn written(address: usize, len: usize, event: Event) {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
+            // The common case is a single exact span: no Vec allocation.
+            let first = feed.cards_own.partition_point(|&(_, b)| b <= from);
+            let split = feed.cards_own.get(first).is_some_and(|&(a, _)| a < to);
+            let pieces = if split { outside(from, to, &feed.cards_own) } else { Vec::new() };
+            let whole = (!split).then_some((from, to));
             let mut kept = 0;
-            for (a, b) in pieces {
+            for (a, b) in whole.into_iter().chain(pieces) {
                 match feed.queue(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
@@ -1623,25 +1679,119 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken_many(q.arena, number, q.pieces);
+/// A packed upload cut, with the feed lock released during driver
+/// allocation. Its submission number protects it until GPU retirement.
+fn packed_piece(len: u64, number: u64) -> Piece {
+    let mut made: Option<Made> = None;
+    loop {
+        let mut f = feed();
+        match f.staging.cut_from(len, &mut made) {
+            Ok(piece) => {
+                f.staging.taken(piece.arena, number);
+                drop(f);
+                drop(made);
+                return piece;
+            }
+            Err(want) => {
+                drop(f);
+                drop(made.take());
+                made = want.make();
+                if made.is_none() {
+                    crate::host::fail(format_args!("no upload memory for {len} bytes of immutable heap snapshots"));
+                }
+            }
         }
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+    }
+}
+
+/// Last-writer planning includes both CPU snapshots and already-staged
+/// writes. A declined planner uses the original ordered intervals.
+fn pack(pending: &[Pending], cpu: &[u8], number: u64) -> Vec<Queued> {
+    use crate::resource_plan::CopyPart;
+    let parts = crate::resource_plan::copy_plan_by(pending.len(), |i| {
+        let (at, len) = pending[i].span();
+        (0, at, len)
+    }).unwrap_or_else(|| pending.iter().enumerate().map(|(index, p)| {
+        CopyPart { index, skip: 0, len: p.span().1 }
+    }).collect());
+    let bytes: u64 = parts.iter().filter(|p| matches!(&pending[p.index], Pending::Cpu { .. }))
+        .map(|p| p.len).sum();
+    let packed = (bytes != 0).then(|| packed_piece(bytes, number));
+    let mut cursor = 0u64;
+    let mut out: Vec<Queued> = Vec::with_capacity(parts.len());
+    for part in parts {
+        let q = match &pending[part.index] {
+            Pending::Cpu { at, offset, .. } => {
+                let piece = packed.as_ref().expect("CPU snapshot has an upload piece");
+                let begin = *offset + part.skip as usize;
+                let data = &cpu[begin..begin + part.len as usize];
+                // SAFETY: disjoint immutable snapshot, inside the packed
+                // cut, whose size is the sum of the retained CPU parts.
+                unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), piece.data.add(cursor as usize), data.len()) };
+                let q = Queued { buffer: piece.buffer.clone(), offset: piece.offset + cursor,
+                    arena: piece.arena, at: *at + part.skip, len: part.len, pieces: 0 };
+                cursor += part.len;
+                q
+            }
+            Pending::Staged(q) => Queued { buffer: q.buffer.clone(), offset: q.offset + part.skip,
+                arena: q.arena, at: q.at + part.skip, len: part.len, pieces: 0 },
+        };
+        // Never bridge a gap or re-read title memory.
+        if let Some(last) = out.last_mut()
+            && last.buffer == q.buffer
+            && last.at.checked_add(last.len) == Some(q.at)
+            && last.offset.checked_add(last.len) == Some(q.offset)
+        {
+            last.len += q.len;
+            crate::resource_plan::heap_copy_joined();
+        } else {
+            out.push(q);
+        }
+    }
+    debug_assert_eq!(cursor, bytes);
+    crate::resource_plan::heap_packed(bytes, out.len() as u64);
+    out
+}
+
+/// Detach the journal while producers continue announcing into a new one.
+/// All cuts are held by the same retirement number as their GPU copies.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (mut pending, mut cpu, buffer) = {
+        let mut f = feed();
+        let buffer = f.heap.as_ref()?.shadow.buffer.clone();
+        QUEUED.store(false, Ordering::Release);
+        let pending = std::mem::take(&mut f.queued);
+        let cpu = std::mem::take(&mut f.cpu);
+        for p in &pending {
+            if let Pending::Staged(q) = p {
+                f.staging.taken_many(q.arena, number, q.pieces);
+            }
+        }
+        (pending, cpu, buffer)
     };
-    if queued.is_empty() {
-        return None;
+    if pending.is_empty() { return None; }
+    let queued = if cpu.is_empty() {
+        pending.drain(..).map(|p| match p {
+            Pending::Staged(q) => q,
+            Pending::Cpu { .. } => unreachable!("snapshot journal without bytes"),
+        }).collect()
+    } else {
+        pack(&pending, &cpu, number)
+    };
+    // Discarded resource references are released without the feed lock.
+    pending.clear();
+    cpu.clear();
+    {
+        let mut f = feed();
+        if f.cpu.is_empty() && f.cpu.capacity() < cpu.capacity() {
+            std::mem::swap(&mut f.cpu, &mut cpu);
+        }
+        if f.queued.is_empty() && f.queued.capacity() < pending.capacity() {
+            std::mem::swap(&mut f.queued, &mut pending);
+        }
     }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
+    if crate::cardzones::times() { lie(&queued); }
+    if queued.is_empty() { return None; }
     Some((queued, buffer))
 }
 

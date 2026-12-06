@@ -6950,7 +6950,7 @@ impl Host {
     /// Called under the submission lock, as [`Host::copy_send`] is; taken
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
-    fn behind_copies(&self, queue: usize) {
+    fn signal_pending_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
@@ -6960,6 +6960,10 @@ impl Host {
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    fn behind_copies(&self, queue: usize) {
+        self.signal_pending_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
@@ -8800,9 +8804,12 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            if start != end {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            }
+            // An empty group can still carry a title bottom-of-pipe write.
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -9343,6 +9350,21 @@ impl Host {
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission.
         self.object_send(this_submission);
+        // The already captured wave is sent under the same submission
+        // lock and retirement number. Geometry precedes heap copies.
+        // Producers and preparation may add events; the late drain below
+        // still consumes them before the lists can run.
+        if crate::perf_flags::early_heap_send()
+            && !crate::resource_plan::verify_events()
+            && crate::heapfeed::queued()
+        {
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            self.pieces_send(this_submission);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            crate::heapfeed::send(self, this_submission);
+            self.signal_pending_copies();
+            crate::resource_plan::early_upload_wave();
+        }
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();

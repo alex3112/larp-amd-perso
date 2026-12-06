@@ -47,3 +47,15 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+/// Capture small fed-heap writes in an immutable ordinary-memory journal.
+pub(crate) fn heap_snapshot_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_HEAP_SNAPSHOT_PACK", "packed immutable heap snapshots")
+}
+
+/// Send the captured heap wave before submission preparation.
+pub(crate) fn early_heap_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_EARLY_HEAP_SEND", "early heap upload wave")
+}

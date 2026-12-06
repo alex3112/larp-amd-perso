@@ -216,6 +216,17 @@ pub(crate) fn barriers_joined(n: u64) {
     if n != 0 { SAVED_WORK[4].fetch_add(n, Relaxed); }
 }
 
+static UPLOAD_WAVES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+pub(crate) fn heap_snapshot(bytes: u64) {
+    UPLOAD_WAVES[0].fetch_add(1, Relaxed);
+    UPLOAD_WAVES[1].fetch_add(bytes, Relaxed);
+}
+pub(crate) fn heap_packed(bytes: u64, copies: u64) {
+    UPLOAD_WAVES[2].fetch_add(bytes, Relaxed);
+    UPLOAD_WAVES[3].fetch_add(copies, Relaxed);
+}
+pub(crate) fn early_upload_wave() { UPLOAD_WAVES[4].fetch_add(1, Relaxed); }
+
 static COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 pub(crate) fn copy_counts(requests: u64, bytes: u64, recorded: u64, sent: u64) {
     for (counter, value) in COPIES.iter().zip([requests, bytes, recorded, sent]) {
@@ -233,6 +244,10 @@ pub(crate) fn report(frames: f64) {
         SAVED_WORK.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
     tracing::debug!(tables, entries, empty_lists, heap_joins, barrier_joins,
         "resource plan: recording work eliminated per frame");
+    let [snapshots, captured, packed, commands, early] =
+        UPLOAD_WAVES.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
+    tracing::debug!(snapshots, captured_mb = captured / 1e6, packed_mb = packed / 1e6,
+        commands, early, "resource plan: heap upload waves per frame");
     let b = BARRIERS.each_ref().map(|v| v.swap(0, Relaxed) as f64 / frames.max(1.0));
     if b[0] != 0.0 || b[1] != 0.0 {
         tracing::debug!(global = b[0], native = b[1], "resource plan: barriers per frame");

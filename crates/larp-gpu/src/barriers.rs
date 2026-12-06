@@ -729,8 +729,7 @@ impl Read {
     /// Exact, GPU-only native allocations in an all-buffer call.
     /// No indirect, copy, depth, alias or widened access is narrowed.
     fn native_buffer(&mut self, r: &BufferRecord) -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var_os("LARP_NATIVE_BARRIERS").is_none_or(|v| v != "0")) {
+        if !native_barriers_enabled() {
             return false;
         }
         let g = Global { sync: r.sync, access: r.access };
@@ -1695,4 +1694,9 @@ pub(crate) mod stats {
             c[SYNC_418],
         );
     }
+}
+
+pub(crate) fn native_barriers_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_NATIVE_BARRIERS").is_none_or(|v| v != "0"))
 }

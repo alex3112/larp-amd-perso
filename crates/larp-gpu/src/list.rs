@@ -1038,14 +1038,37 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .iter()
             .filter_map(|b| host_barrier(list, b))
             .collect();
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
+        // A legacy buffer UAV barrier can name a standalone exact owner
+        // instead of every shader write. Mixed/unproven buffer barriers
+        // keep the original global ordering, including transitions.
+        let mut owners: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+        let mut fallback = false;
+        for b in barriers.iter().filter(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
+            if b.kind == 2 && b.flags == 0 && crate::barriers::native_barriers_enabled()
+                && let Some(owner) = crate::shadow::native_barrier_owner(b.first as usize)
+            {
+                if !owners.iter().any(|old| std::sync::Arc::ptr_eq(old, &owner)) {
+                    owners.push(owner);
+                }
+            } else {
+                fallback = true;
+                break;
+            }
+        }
+        if fallback {
             host.push(UAV_BARRIER);
+            crate::resource_plan::barrier_counts(1, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+        } else {
+            use windows::core::Interface;
+            crate::resource_plan::barrier_counts(0, owners.len() as u64);
+            for owner in &owners {
+                list.hold_copy(owner);
+                host.push(Barrier { first: owner.buffer.as_raw().cast_const().cast(), ..UAV_BARRIER });
+            }
         }
         if !host.is_empty() {
             #[cfg(feature = "diagnostics")]

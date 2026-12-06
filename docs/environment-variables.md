@@ -132,3 +132,13 @@ Build 16 retains the bindless heap's pure GPU-owned buffer read set in immutable
 Ordinary diagnostic draw tracing now retains a bounded compact frame context (256 entries), while the first startup draws and explicitly listed capture frames still record full resource descriptions. Diagnostic descriptions never read a GPU-owned constant from stale title RAM. `LARP_VERIFY_RESOURCE_EVENTS=1` restores deep descriptions for the retained entries as well.
 
 Build 17: exact unchanged transient descriptor refills retain the existing immutable table and owed bits within the same list and live epochs (deep verification uses the ordinary path). The fed graphics heap packs byte-addressed upload snapshots and folds touching source/destination spans before submission, keeping arena retirement counts. The copy planner skips redundant sorting and repeated identical spans. Only title lists proved state-only since reset omit GPU execution, retaining submission and fence semantics; GPU timing/profiling keeps all lists. Native buffer barriers admit complete all-buffer calls only for exact validated owners; adjacent identical global barriers in one call are folded. Existing counters plus `resource plan: recording work eliminated per frame` quantify the changes.
+
+### Build 18: submission overlap and immutable heap journal
+
+| Variable | Values | Default | Effect |
+| --- | --- | --- | --- |
+| `LARP_HEAP_SNAPSHOT_PACK` | `0`, `1` | `1` | Capture small heap writes (up to 16 KiB) in a bounded 4 MiB immutable CPU journal, then pack exact last-writer spans in destination order. Large writes, full initialization, over-budget events and heap-model checks use original direct staging. |
+| `LARP_EARLY_HEAP_SEND` | `0`, `1` | `1` | Send a captured heap/geometry wave during submission preparation, retaining a final drain and all GPU copy fences. Deep resource verification retains the original late-only order. |
+| `LARP_SUBRENDER_POLICY` | `auto`, `native`, `extended` | `auto` | Up to 12 logical CPUs preserve the original five recorders and native async-compute configuration; larger hosts retain extended recording. Explicit `LARP_SUBRENDER_WORKERS=5..8` overrides the policy. More than five recorders still requires async compute off because of the engine's context limit. |
+
+New metrics: `resource plan: heap upload waves per frame`. Legacy UAV barriers use resource-scoped native owners only where the existing exact-owner proof applies. Empty submission groups keep fence signals without an empty ExecuteCommandLists. The writable fed heap and its aliased typed views retain their device-local backing; GPU_UPLOAD support alone is not proof that the whole heap can be CPU-mapped without breaking its shader and alias contracts.
