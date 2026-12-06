@@ -83,3 +83,12 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_ASYNC_SWEEP` | `0`, `1` | `1` | Run periodic maintenance without forcing every GPU flight to land. `0` restores the old five-second settle. |
 | `LARP_OPT_RELEASE_HELD` | `0`, `1` | `1` | Reap release-only idle shadows off the submitting/landing thread after their retirement fence. The queue is bounded to 64 jobs and 64 MiB of estimated retained shadow bytes; saturation falls back to inline release. `0` disables the worker. |
 | `LARP_RT_TARGETED_BARRIERS` | `0`, `1` | `1` | Use resource-scoped RT copy and instance-batch UAV barriers where dependencies are known. Keep the first instance decode's global dependency and all unproven build barriers. `0` restores the original global barriers. |
+
+## Personal build 7 VRAM fragmentation and maintenance
+
+| Variable | Values | Default | Effect |
+|---|---|---|---|
+| `LARP_TEXHEAP_SIZE_CLASSES` | `0`, `1` | `1` | Five size/type pools (16/32/64 MiB), best-fit placement, dedicated non-target allocations above 16 MiB. `0` restores the three original 64 MiB pools. Existing MSAA alignment and conservative 64 MiB budget-growth check are preserved. |
+| `LARP_ADAPTIVE_VRAM_PLACEMENT` | `0`, `1` | `1` | At DXGI budgets >= 10 GiB, increase copy-placement allowance only when free physical RAM falls below 4 GiB; below 2 GiB use at most target minus streaming reserve. Normal or unknown RAM keeps the original 80% allowance. `0` always uses the original cap. |
+| `LARP_DESCRIPTOR_SWEEP_SLICES` | `0`, `1` | `1` | Sweep one quarter of staged pages and shared shards per eligible frame, preserving entry/index lock order and live-list serial retirement. `0` restores the full scan every four frames. |
+| `LARP_VRAM_SHADOW_EVICTION` | `0`, `1` | `1` | Under VRAM pressure, shorten idle VRAM-backed shadow expiry to 2 seconds, keeping the existing four-frame minimum, ownership/refcount checks and fence-safe reaper. `0` keeps RAM-only policy. |

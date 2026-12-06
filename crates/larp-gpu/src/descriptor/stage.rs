@@ -2107,20 +2107,28 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
-/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
-/// the sets of threads that make views no more. Called before a submission
-/// starts, by the thread that submits.
+/// Incremental maintenance: one of four page/shard slices per eligible
+/// frame instead of one full scan every four frames. Idle eligibility
+/// and live-list serial protection are unchanged.
 pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static SLICE: AtomicU64 = AtomicU64::new(0);
+    static INCREMENTAL: OnceLock<bool> = OnceLock::new();
+    let incremental = *INCREMENTAL.get_or_init(|| std::env::var_os("LARP_DESCRIPTOR_SWEEP_SLICES").is_none_or(|v| v != "0"));
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+    let interval = if incremental { 1 } else { SWEEP_FRAMES };
+    if frame < last + interval || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    let slice = (SLICE.fetch_add(1, Relaxed) % SWEEP_FRAMES) as usize;
     let now = frame + 1;
+    let mut gone_table = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {
+            if incremental && p % SWEEP_FRAMES as usize != slice {
+                continue;
+            }
             let Some(page) = page.get() else { continue };
             for (n, e) in page.iter().enumerate() {
                 let used = e.used.load(Relaxed);
@@ -2145,16 +2153,25 @@ pub(crate) fn sweep() {
                 e.view.store(std::ptr::null_mut(), Release);
                 if let Some(kept) = held.take() {
                     count(let_go);
-                    retire(Ended::Kept(kept));
+                    gone_table.push(Ended::Kept(kept));
                 }
-                // Under the entry's lock: a making of it inserts its range so.
+                // Keep entry -> range lock order. Removing by ID later
+                // could delete a replacement's newly inserted range.
                 if let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                     ranged.remove((p * PAGE + n) as u32);
                 }
             }
         }
     }
-    for shared in &SHARED {
+    // Stamp after unpublishing all old views. A later serial is conservative:
+    // any list that might have read an old pointer is still covered.
+    if !gone_table.is_empty() {
+        retire_all(gone_table);
+    }
+    for (shard, shared) in SHARED.iter().enumerate() {
+        if incremental && shard % SWEEP_FRAMES as usize != slice {
+            continue;
+        }
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
@@ -2175,6 +2192,10 @@ pub(crate) fn sweep() {
         // Out of their map and its index, they end.
         retire_all(gone.into_iter().map(Ended::Kept));
         drop(unindexed);
+    }
+    // Thread sets keep the original maintenance frequency.
+    if incremental && slice != 0 {
+        return;
     }
     // Threads that make views of per-frame memory no more: their sets end.
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();

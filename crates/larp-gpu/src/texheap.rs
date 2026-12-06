@@ -9,10 +9,9 @@
 //! is there already asks the kernel for nothing.
 //!
 //! The heaps and their pieces are D3D12 Memory Allocator's (`d3d12ma/`,
-//! built by `build.rs`), behind the functions here: heaps of [`BLOCK`]
-//! bytes in two pools of the layer's, by what they may hold
-//! (`d3d12ma/shim.cpp` has why the pools are the layer's and their heaps of
-//! one size), and a piece taken back when the host destroys the texture
+//! built by `build.rs`), behind the functions here: fixed-size heaps of up
+//! to [`BLOCK`] bytes, separated by resource type, alignment and size class
+//! (`d3d12ma/shim.cpp`), and a piece taken back when the host destroys the texture
 //! placed in it (the piece is the texture's private data).
 //!
 //! Whether a heap may be made for a texture is the budget's word
@@ -45,7 +44,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, segregated: i32, heaps: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -61,8 +60,7 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// The maximum pooled heap size; also the conservative heap-growth check.
 pub(crate) const BLOCK: u64 = 64 << 20;
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -78,6 +76,7 @@ static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
+            let segregated = std::env::var_os("LARP_TEXHEAP_SIZE_CLASSES").is_none_or(|v| v != "0");
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -85,15 +84,16 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, segregated.into(), &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
             match made {
                 Ok(allocator) => {
                     tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
-                         layer's pools, a heap made while the card's budget allows",
+                        segregated,
+                        "placed textures: D3D12MA {} pools, maximum heap {} MB, growth subject to card budget",
+                        if segregated { "size-class" } else { "legacy" },
                         BLOCK >> 20
                     );
                     Some(allocator)

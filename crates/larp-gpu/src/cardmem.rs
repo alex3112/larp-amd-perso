@@ -145,16 +145,27 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed_since: u64,
+    ram_at: Option<Instant>,
+    ram_available: Option<u64>,
+    placement_cap: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look {
+    frame: 0, at: None, figures: None, heaps: 0, placed_since: 0,
+    ram_at: None, ram_available: None, placement_cap: 0,
+});
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
-    let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l)
+}
+
+fn refresh_look(l: &mut Look) -> (Option<Figures>, u64) {
+    let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
@@ -165,7 +176,14 @@ fn look() -> (Option<Figures>, u64) {
         used,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed_since = 0;
+    if adaptive_placement() && l.figures.is_some_and(|f| f.budget >= SHARE_UNDER)
+        && l.ram_at.is_none_or(|at| at.elapsed() >= Duration::from_millis(250))
+    {
+        l.ram_available = crate::host::available_physical_ram();
+        l.ram_at = Some(Instant::now());
+    }
+    l.placement_cap = l.figures.map_or(0, |f| placement_cap(f, l.ram_available, adaptive_placement()));
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -233,19 +251,60 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
-/// Whether a copy of title memory of `bytes` may be made in the card's
-/// memory instead of the PC's (`crate::shadow`): with it the use stays
-/// under four fifths of the budget. Copies are made as the world loads,
-/// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+fn adaptive_placement() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_ADAPTIVE_VRAM_PLACEMENT").is_none_or(|v| v != "0"))
+}
+
+/// Keep the historical 80% limit when RAM is plentiful or unknown, and
+/// on small VRAM budgets. With RAM pressure, use some of the unused card
+/// capacity but never consume the streamed-texture reserve below target.
+fn placement_cap(f: Figures, ram: Option<u64>, adaptive: bool) -> u64 {
+    let base = f.budget / 10 * 8;
+    if !adaptive || f.budget < SHARE_UNDER {
+        return base;
+    }
+    let Some(ram) = ram else { return base };
+    let extra = f.target().saturating_sub(f.reserve()).saturating_sub(base);
+    if ram < 2 << 30 {
+        base + extra
+    } else if ram < 4 << 30 {
+        base + extra / 2
+    } else {
+        base
+    }
+}
+
+/// Admission and accounting use the same snapshot lock, so concurrent
+/// recording threads cannot all spend the same headroom or charge a
+/// reservation to an already-reset snapshot.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (Some(f), _) = refresh_look(&mut l) else { return true };
+    let may = f.used.saturating_add(l.placed_since).saturating_add(bytes) <= l.placement_cap;
     if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+        l.placed_since = l.placed_since.saturating_add(bytes);
     }
     may
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    #[test]
+    fn ram_pressure_uses_only_headroom_outside_streaming_reserve() {
+        let f = Figures { budget: 12 << 30, system: 12 << 30, used: 0 };
+        let base = f.budget / 10 * 8;
+        let high = f.target() - f.reserve();
+        assert_eq!(placement_cap(f, None, true), base);
+        assert_eq!(placement_cap(f, Some(4 << 30), true), base);
+        assert_eq!(placement_cap(f, Some(3 << 30), true), base + (high - base) / 2);
+        assert_eq!(placement_cap(f, Some(1 << 30), true), high);
+        assert_eq!(placement_cap(f, Some(1 << 30), false), base);
+        let small = Figures { budget: 8 << 30, system: 8 << 30, used: 0 };
+        assert_eq!(placement_cap(small, Some(1 << 30), true), small.budget / 10 * 8);
+    }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -274,9 +333,6 @@ pub(crate) fn share_pool() -> bool {
 /// 9.4 to 9.7 GB on the card. (The system's budget is under the card's
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
-
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
@@ -326,8 +382,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            "; the streamed textures' heaps: {blocks} blocks ({} MB pooled), {} MB in heaps of one texture",
+            mb(pooled),
             mb(all.saturating_sub(pooled))
         )
     });
