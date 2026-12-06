@@ -738,10 +738,14 @@ fn hand_out(
     let host = if builder || shaders.is_empty() {
         Arc::new(host)
     } else {
-        for s in &shaders {
-            record.shader(s);
+        // The full catalogue is only needed by full-preload mode.
+        // Adaptive mode learns actual first use in make::ready instead.
+        if make::full_preload() {
+            for s in &shaders {
+                record.shader(s);
+            }
+            created::note(host.key(), &record, &shaders);
         }
-        created::note(host.key(), &record, &shaders);
         make::created(host)
     };
     let quad = OnceLock::new();
@@ -911,6 +915,7 @@ mod blobs;
 mod created;
 pub(crate) mod host;
 mod make;
+mod usage;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -935,6 +940,11 @@ pub fn stacks_at_stall(dump: fn()) {
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
+}
+
+/// Seed adaptive startup with measured early-use keys for an exact title.
+pub fn seed_pipeline_usage(keys: &'static str) {
+    usage::seed(keys);
 }
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):

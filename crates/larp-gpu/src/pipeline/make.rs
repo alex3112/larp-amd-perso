@@ -1,13 +1,13 @@
-//! Host pipelines are made by workers, from the start on: every pipeline
-//! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
-//! across the top of the picture ([`progress`]). Translating a shader and
-//! the host driver's compile take from milliseconds to seconds each, and
-//! the title draws with any of its 84,000 pipelines with no word before:
-//! made at the first draw, each held the title's thread for its making
-//! (one run: 1,050 first uses in 19 minutes of driving, 809 made by
-//! title threads).
+//! Adaptive startup: only a bounded set of pipelines actually used in
+//! previous sessions is preloaded, as their live title recipes arrive.
+//! Every other pipeline is resolved on its first actual draw/dispatch;
+//! cache validation and the required waits remain unchanged. Speculative
+//! work never holds the menu or the render-phase creation barrier.
+//! Full catalogue warmup remains an explicit compatibility mode
+//! (LARP_PIPELINE_PRELOAD=all), and the fallback for an unknown watchdog.
+//! The title can create tens of thousands of unused permutations; none
+//! needs translation, disk probing or PSO creation merely because its
+//! recipe was created in adaptive mode.
 //!
 //! A draw or dispatch whose pipeline is still not made (a first run has no
 //! list, and the title creates its second batch 23 s before its world)
@@ -51,6 +51,9 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Selected from real previous use: retain the prepared PSO, rather
+    /// than creating and immediately destroying it as catalogue warmup did.
+    predicted: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -77,6 +80,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            predicted: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -95,6 +99,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            predicted: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -144,7 +149,9 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !self.computes()
+            && !self.predicted.load(Ordering::Acquire)
+            && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -165,7 +172,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || self.predicted.load(Ordering::Acquire) || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -324,10 +331,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        // Learn real requests, not the title's permutation catalogue.
+        super::usage::note(&p.key);
+        if full_preload() && let Some(base) = &p.base {
+            super::created::note_quad(&base.key);
+        }
+        if p.predicted.load(Ordering::Acquire) && p.made.get().is_some() {
+            PREDICTED_READY.fetch_add(1, Ordering::Relaxed);
+        } else {
+            FIRST_USE_NOT_READY.fetch_add(u64::from(p.made.get().is_none()), Ordering::Relaxed);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -838,15 +852,74 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
-/// At the title's creation of a pipeline: the one with its key, queued for
-/// the workers. The first creation starts the listed ones ([`listed`]).
+/// Use the old catalogue barrier only when explicitly requested or when
+/// the watchdog's verified heartbeat is unavailable. The latter preserves
+/// the original cold-start protection on other executable builds.
+pub(crate) fn full_preload() -> bool {
+    static FULL: OnceLock<bool> = OnceLock::new();
+    *FULL.get_or_init(|| {
+        let explicit = std::env::var("LARP_PIPELINE_PRELOAD")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"));
+        let full = explicit || HEARTBEAT.load(Ordering::Relaxed) == 0;
+        tracing::info!(full, explicit, watchdog = HEARTBEAT.load(Ordering::Relaxed) != 0,
+            "pipelines: startup policy (full catalogue or adaptive demand)");
+        full
+    })
+}
+
+static PREDICTED_QUEUED: AtomicU64 = AtomicU64::new(0);
+static PREDICTED_READY: AtomicU64 = AtomicU64::new(0);
+static FIRST_USE_NOT_READY: AtomicU64 = AtomicU64::new(0);
+
+/// Warm only recipes selected from actual use in earlier sessions, once.
+fn predict(p: &Arc<Pending>) {
+    if super::usage::selected(&p.key)
+        && super::skipped_shader(&p.shaders).is_none()
+        && !p.shaders.is_empty()
+        && !p.predicted.swap(true, Ordering::AcqRel)
+    {
+        PREDICTED_QUEUED.fetch_add(1, Ordering::Relaxed);
+        // Keep the resulting PSO resident; the selected set is bounded.
+        queue(p);
+    }
+}
+
+/// At live creation the title receives the same shared recipe as before.
+/// In adaptive mode there is no replay of the full historical catalogue.
 pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
-    LISTED.call_once(listed);
+    let full = full_preload();
+    LISTED.call_once(|| {
+        if full {
+            listed();
+        } else {
+            feeder();
+            super::usage::announce();
+        }
+    });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    if full {
+        queue(&p);
+    } else {
+        predict(&p);
+        // The variant has its own usage key. Do not construct it for
+        // every graphics permutation just to test its membership.
+        if p.graphics.is_some() && super::usage::selected(&quad_key(&p.key)) {
+            predict(&shared(Pending::quad_of(&p)));
+        }
+    }
     p
+}
+
+/// Counters used by the regular cache report, even when no bulk queue
+/// ever existed. A first-use miss may still load a valid cached blob.
+pub(crate) fn adaptive_figures() -> [u64; 3] {
+    [
+        PREDICTED_QUEUED.load(Ordering::Relaxed),
+        PREDICTED_READY.load(Ordering::Relaxed),
+        FIRST_USE_NOT_READY.load(Ordering::Relaxed),
+    ]
 }
 
 /// Queues every pipeline the list of earlier runs names
@@ -942,6 +1015,14 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 /// returns at once; in a first run the title stands on its loading screen
 /// until the batch is made, the count at the top ([`progress`]).
 pub fn wait_until_all_made() {
+    if !full_preload() {
+        // The title's recipe creation phase is complete. A real PSO is
+        // still required at ready(), which waits before recording work.
+        // Speculative historical requests are not a render dependency.
+        tracing::info!(queued = waiting(), predicted = PREDICTED_QUEUED.load(Ordering::Relaxed),
+            "pipelines: render phases ready, no adaptive catalogue barrier");
+        return;
+    }
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
     feeder();

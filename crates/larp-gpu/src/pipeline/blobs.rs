@@ -143,6 +143,7 @@ fn vkd3d_host() -> Option<&'static str> {
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
+    super::usage::save();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -671,7 +672,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && !super::usage::waiting() && WRITTEN.load(Relaxed) == written {
         return;
     }
     LAST.store(now, Relaxed);
@@ -709,8 +710,12 @@ fn say(at: &str) {
         .join("; ");
     let loaded: u64 = COUNTS.with_blob.iter().map(Timed::n).sum();
     let made: u64 = COUNTS.without.iter().map(Timed::n).sum();
+    let [predicted, predicted_ready, first_use_not_ready] = super::make::adaptive_figures();
     tracing::debug!(
         at,
+        predicted,
+        predicted_ready,
+        first_use_not_ready,
         loaded_with_blob = loaded,
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),

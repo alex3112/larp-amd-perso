@@ -36,3 +36,10 @@ pub fn identify(blake3_hex: &str) -> Option<&'static KnownBuild> {
         .iter()
         .find(|b| b.blake3.eq_ignore_ascii_case(blake3_hex))
 }
+
+/// Measured first-use keys for this exact executable, never for unknown builds.
+pub fn early_pipeline_usage(blake3_hex: &str) -> Option<&'static str> {
+    identify(blake3_hex)
+        .filter(|build| build.blake3 == KNOWN_BUILDS[0].blake3)
+        .map(|_| include_str!("early_pipelines/b99f876b74d4a77f.txt"))
+}
