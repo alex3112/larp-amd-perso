@@ -3,8 +3,9 @@
 //! Every other pipeline is resolved on its first actual draw/dispatch;
 //! cache validation and the required waits remain unchanged. Speculative
 //! work never holds the menu or the render-phase creation barrier.
-//! Full catalogue warmup remains an explicit compatibility mode
-//! (LARP_PIPELINE_PRELOAD=all), and the fallback for an unknown watchdog.
+//! Full catalogue warmup is the default, with menu and render-phase barriers.
+//! Adaptive demand is experimental and requires LARP_PIPELINE_PRELOAD=adaptive
+//! and a verified watchdog heartbeat.
 //! The title can create tens of thousands of unused permutations; none
 //! needs translation, disk probing or PSO creation merely because its
 //! recipe was created in adaptive mode.
@@ -852,16 +853,19 @@ fn queue(p: &Arc<Pending>) {
     }
 }
 
-/// Use the old catalogue barrier only when explicitly requested or when
-/// the watchdog's verified heartbeat is unavailable. The latter preserves
-/// the original cold-start protection on other executable builds.
+/// Full catalogue warmup is the safe default. Only an explicit adaptive
+/// request with a verified watchdog can bypass the menu and loading barriers.
+fn full_preload_policy(value: Option<&str>, watchdog: bool) -> bool {
+    !watchdog || !value.is_some_and(|v| v.trim().eq_ignore_ascii_case("adaptive"))
+}
+
 pub(crate) fn full_preload() -> bool {
     static FULL: OnceLock<bool> = OnceLock::new();
     *FULL.get_or_init(|| {
-        let explicit = std::env::var("LARP_PIPELINE_PRELOAD")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"));
-        let full = explicit || HEARTBEAT.load(Ordering::Relaxed) == 0;
-        tracing::info!(full, explicit, watchdog = HEARTBEAT.load(Ordering::Relaxed) != 0,
+        let value = std::env::var("LARP_PIPELINE_PRELOAD").ok();
+        let watchdog = HEARTBEAT.load(Ordering::Relaxed) != 0;
+        let full = full_preload_policy(value.as_deref(), watchdog);
+        tracing::info!(full, requested = ?value, watchdog,
             "pipelines: startup policy (full catalogue or adaptive demand)");
         full
     })
@@ -1436,6 +1440,18 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_catalogue_is_default_and_adaptive_requires_explicit_opt_in() {
+        for watchdog in [false, true] {
+            for value in [None, Some(""), Some("all"), Some(" ALL "), Some("invalid"), Some("0")] {
+                assert!(full_preload_policy(value, watchdog));
+            }
+        }
+        assert!(!full_preload_policy(Some("adaptive"), true));
+        assert!(!full_preload_policy(Some(" Adaptive "), true));
+        assert!(full_preload_policy(Some("adaptive"), false));
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
