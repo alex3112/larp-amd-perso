@@ -63,6 +63,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | `high` (75%) | Worker thread count for background shader/pipeline compilation. |
 | `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `pl`, `pt-BR`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
+| `LARP_SOUND_THREADS` | `0`, `1` | `1` | Registers the XMA decoder and threads that process/mix audio with Windows Pro Audio (MMCSS). Uses MMCSS task-relative priority, with ordinary priority on failure. `0` disables all registrations. A valid explicit `LARP_XMA_PRIORITY` bypasses MMCSS for the XMA decoder. |
+| `LARP_SOUND_PACERS` | `auto`, `0`, `1` | `auto` | Pacing-thread registration: `auto` requires an audio-related Windows thread name plus the 1–2 ms / low-CPU test; `0` disables pacing guesses; `1` explicitly enables the broader PR #654 heuristic for unnamed threads. At most three successful guessed registrations; slots return on failure/exit. `Sleep(0)` and failed CPU measurements never qualify. `LARP_SOUND_THREADS=0` overrides this. |
 | `LARP_DSTORAGE_WORKERS` | `<1..64>` | logical cores | Worker thread count for DirectStorage decompression. |
 | `LARP_DSTORAGE_STAGING_MB` | `<16..512>` | `32` | DirectStorage staging buffer size in MiB for fast NVMe drives. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |

@@ -260,6 +260,9 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     // SAFETY: a connection from `XApuConnect`; every command starts with an id.
     let (connection, id) = unsafe { (&*handle, command.read_unaligned()) };
+    // Activation/setup can run on the main thread. Only processing audio
+    // identifies an audio worker worth registering with MMCSS.
+    if id.kind == PROCESS { super::audio::sound::seen("APU processor"); }
     let mut state = lock(connection);
     let stream = id.stream as usize;
     if stream >= state.streams.len() {
